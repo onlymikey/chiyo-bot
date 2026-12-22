@@ -1,0 +1,82 @@
+server:
+  port: 2333
+  address: 0.0.0.0
+
+lavalink:
+  plugins:
+    # Plugin oficial de YouTube para Lavalink v4 (reemplaza la fuente integrada)
+    - dependency: "dev.lavalink.youtube:youtube-plugin:1.18.2"
+      repository: "https://maven.lavalink.dev/releases"
+      snapshot: false
+    # LavaSrc para Spotify / Apple Music / Deezer via mirroring (Fase 1)
+    - dependency: "com.github.topi314.lavasrc:lavasrc-plugin:4.8.3"
+      repository: "https://maven.lavalink.dev/releases"
+      snapshot: false
+
+  pluginsDir: "./plugins"
+  server:
+    # Se inyecta desde docker-compose.yml (solo accesible en la red interna)
+    password: "${LAVALINK_SERVER_PASSWORD:chiyo_internal_lavalink_pass}"
+    sources:
+      youtube: false       # Manejado por youtube-plugin
+      bandcamp: true
+      soundcloud: true
+      twitch: true
+      vimeo: true
+      http: true
+      local: true          # Preparado para leer archivos de /data/tts_cache en Fase 1
+    bufferDurationMs: 400
+    frameBufferDurationMs: 5000
+    opusEncodingQuality: 10
+    resamplingQuality: HIGH
+    trackStuckThresholdMs: 10000
+    useSeekGhosting: true
+    youtubePlaylistLoadLimit: 6
+    playerUpdateInterval: 5
+    youtubeSearchEnabled: false
+    soundcloudSearchEnabled: true
+
+plugins:
+  youtube:
+    enabled: true
+    allowSearch: true
+    allowDirectVideoIds: true
+    allowDirectPlaylistIds: true
+    clients:
+      - TV
+      - MUSIC
+      - IOS
+      - MWEB
+      - ANDROID_VR
+      - WEB
+      - WEBEMBEDDED
+    remoteCipher:
+      url: "http://yt-cipher:8001"
+      password: "${YT_CIPHER_TOKEN:chiyo_internal_cipher_pass}"
+      userAgent: "chiyo-bot-lavalink"
+    oauth:
+      enabled: ${YOUTUBE_OAUTH_ENABLED:false}
+      refreshToken: ${YOUTUBE_OAUTH_REFRESH_TOKEN:}
+
+  lavasrc:
+    providers:
+      - "ytsearch:\"%ISRC%\""
+      - "ytsearch:%QUERY%"
+      - "scsearch:%QUERY%"
+    sources:
+      # Mantener en false en Fase 0 hasta agregar SPOTIFY_CLIENT_ID y SPOTIFY_CLIENT_SECRET en Fase 1
+      spotify: false
+      applemusic: false
+      deezer: false
+      yandexmusic: false
+      flowerytts: false
+      youtube: false
+
+metrics:
+  prometheus:
+    enabled: false
+
+logging:
+  level:
+    root: INFO
+    lavalink: INFO

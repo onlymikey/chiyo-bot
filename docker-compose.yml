@@ -1,0 +1,88 @@
+services:
+  yt-cipher:
+    image: ghcr.io/kikkia/yt-cipher:master
+    container_name: chiyo-yt-cipher
+    restart: unless-stopped
+    environment:
+      - API_TOKEN=${YT_CIPHER_TOKEN:-chiyo_internal_cipher_pass}
+      - PORT=8001
+      - TZ=${TIMEZONE:-America/Mexico_City}
+    networks:
+      - chiyo-net
+
+  lavalink:
+    image: ghcr.io/lavalink-devs/lavalink:4
+    container_name: chiyo-lavalink
+    restart: unless-stopped
+    depends_on:
+      - yt-cipher
+    environment:
+      - _JAVA_OPTIONS=-Xmx1G
+      - TZ=${TIMEZONE:-America/Mexico_City}
+      - SERVER_PORT=2333
+      - LAVALINK_SERVER_PASSWORD=${LAVALINK_PASSWORD:-chiyo_internal_lavalink_pass}
+      - YOUTUBE_OAUTH_ENABLED=${YOUTUBE_OAUTH_ENABLED:-false}
+      - YOUTUBE_OAUTH_REFRESH_TOKEN=${YOUTUBE_OAUTH_REFRESH_TOKEN:-}
+      - YT_CIPHER_TOKEN=${YT_CIPHER_TOKEN:-chiyo_internal_cipher_pass}
+    volumes:
+      - ./lavalink/application.yml:/opt/Lavalink/application.yml:ro
+      - lavalink_plugins:/opt/Lavalink/plugins
+      - ./data/tts_cache:/data/tts_cache:ro
+    networks:
+      - chiyo-net
+
+  chiyo-bot:
+    build: .
+    image: chiyo-bot:latest
+    container_name: chiyo-bot
+    restart: unless-stopped
+    depends_on:
+      - lavalink
+    env_file:
+      - .env
+    environment:
+      - BOT_ROLE=primary
+      - TZ=${TIMEZONE:-America/Mexico_City}
+      - TIMEZONE=${TIMEZONE:-America/Mexico_City}
+      - DB_PATH=/app/data/chiyo.db
+      - TTS_CACHE_DIR=/data/tts_cache
+      - LAVALINK_HOST=lavalink
+      - LAVALINK_PORT=2333
+      - LAVALINK_PASSWORD=${LAVALINK_PASSWORD:-chiyo_internal_lavalink_pass}
+    volumes:
+      - ./data:/app/data
+      - ./data/tts_cache:/data/tts_cache
+    networks:
+      - chiyo-net
+
+  osaka-bot:
+    build: .
+    image: chiyo-bot:latest
+    container_name: osaka-bot
+    restart: unless-stopped
+    depends_on:
+      - lavalink
+      - chiyo-bot
+    env_file:
+      - .env
+    environment:
+      - BOT_ROLE=secondary
+      - TZ=${TIMEZONE:-America/Mexico_City}
+      - TIMEZONE=${TIMEZONE:-America/Mexico_City}
+      - DB_PATH=/app/data/chiyo.db
+      - TTS_CACHE_DIR=/data/tts_cache
+      - LAVALINK_HOST=lavalink
+      - LAVALINK_PORT=2333
+      - LAVALINK_PASSWORD=${LAVALINK_PASSWORD:-chiyo_internal_lavalink_pass}
+    volumes:
+      - ./data:/app/data
+      - ./data/tts_cache:/data/tts_cache
+    networks:
+      - chiyo-net
+
+networks:
+  chiyo-net:
+    driver: bridge
+
+volumes:
+  lavalink_plugins:

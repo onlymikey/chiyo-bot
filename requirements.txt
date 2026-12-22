@@ -1,0 +1,7 @@
+discord.py[voice]>=2.4.0,<3.0.0
+aiosqlite>=0.20.0
+openai>=1.50.0
+python-dotenv>=1.0.1
+wavelink>=3.4.0,<4.0.0
+edge-tts>=7.0.0
+tzdata>=2024.1
