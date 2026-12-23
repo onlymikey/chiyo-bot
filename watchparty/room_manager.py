@@ -163,6 +163,7 @@ class WatchPartyRoom:
                 client_id=plex_client_id or f"chiyo-wp-{self.channel_id}",
                 burn_subtitles=burn_subs,
                 source_height=self.media.get("video_height"),
+                source_bitrate_kbps=self.media.get("video_bitrate_kbps"),
             )
 
         return {

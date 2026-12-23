@@ -109,7 +109,7 @@ const isTouchDevice =
 const QUALITY_STORAGE_KEY = "chiyo_wp_quality";
 const DEFAULT_QUALITY_PRESETS = [
   { key: "auto", label: "Auto (máx. 1080p)" },
-  { key: "1080p", label: "1080p (8 Mbps)" },
+  { key: "1080p", label: "1080p (6 Mbps)" },
   { key: "720p", label: "720p (3.5 Mbps)" },
   { key: "480p", label: "480p (1.5 Mbps)" },
   { key: "360p", label: "360p (720 kbps)" },
@@ -129,6 +129,7 @@ let hudIdleTimer = null;
 let pulseTimer = null;
 let lastVideoTapAt = 0;
 let singleTapTimer = null;
+let lastHardSeekAt = 0;
 let lastEndedKey = null;
 let dismissedUpNextKey = null;
 let renderedUpNextKey = null;
@@ -279,6 +280,9 @@ function buildFullStreamUrl(streamPath, state) {
 
 function setBuffering(active) {
   isBuffering = active;
+  if (active) {
+    video.playbackRate = 1.0;
+  }
   bufferingPill.classList.toggle("hidden", !active);
 }
 
@@ -425,6 +429,8 @@ function renderSettingsPopover() {
 // HUD auto-hide & Zen / Fullscreen
 // ----------------------------------------------------------------------
 
+const HUD_IDLE_MS = isTouchDevice ? 6000 : 3000;
+
 function clearHudIdle() {
   clearTimeout(hudIdleTimer);
   appShell.classList.remove("hud-idle");
@@ -440,7 +446,7 @@ function scheduleHudIdle() {
   hudIdleTimer = setTimeout(() => {
     const modalOpen = !catalogModal.classList.contains("hidden");
     const popoverOpen = !settingsPopover.classList.contains("hidden");
-    const hoveringHud = hudBottom.matches(":hover") || hudTop.matches(":hover");
+    const hoveringHud = !isTouchDevice && (hudBottom.matches(":hover") || hudTop.matches(":hover"));
     if (modalOpen || popoverOpen || hoveringHud || isSeeking) {
       scheduleHudIdle();
       return;
@@ -448,7 +454,7 @@ function scheduleHudIdle() {
     if (isZenMode || (currentState && currentState.playing)) {
       appShell.classList.add("hud-idle");
     }
-  }, 3000);
+  }, HUD_IDLE_MS);
 }
 
 function setZenMode(enabled) {
@@ -481,16 +487,33 @@ function toggleFullscreen() {
   }
 }
 
-["mousemove", "touchstart", "pointerdown", "keydown"].forEach((evt) => {
-  window.addEventListener(
-    evt,
-    () => {
-      clearHudIdle();
-      scheduleHudIdle();
-    },
-    { passive: true }
-  );
-});
+if (isTouchDevice) {
+  // En móvil NO escuchar touchstart en window: si no, quita hud-idle antes de video.click
+  // y el handler de tap lo vuelve a ocultar en 260ms.
+  [hudTop, hudBottom, touchCenterControls, settingsPopover].forEach((el) => {
+    ["touchstart", "pointerdown"].forEach((evt) => {
+      el.addEventListener(
+        evt,
+        () => {
+          clearHudIdle();
+          scheduleHudIdle();
+        },
+        { passive: true }
+      );
+    });
+  });
+} else {
+  ["mousemove", "keydown"].forEach((evt) => {
+    window.addEventListener(
+      evt,
+      () => {
+        clearHudIdle();
+        scheduleHudIdle();
+      },
+      { passive: true }
+    );
+  });
+}
 
 // ----------------------------------------------------------------------
 // Up Next floating card & Skip Intro / Outro marker button
@@ -631,6 +654,7 @@ async function loadViewerStream(state, startPos) {
 
 function loadStream(url, startPos) {
   if (!url) return;
+  video.playbackRate = 1.0;
   if (hls) {
     hls.destroy();
     hls = null;
@@ -641,8 +665,11 @@ function loadStream(url, startPos) {
       enableWorker: true,
       startPosition: Math.max(0, startPos || 0),
       lowLatencyMode: false,
-      maxBufferLength: 45,
-      maxMaxBufferLength: 90,
+      maxBufferLength: 20,
+      maxMaxBufferLength: 45,
+      backBufferLength: 15,
+      highBufferWatchdogPeriod: 3,
+      nudgeMaxRetry: 5,
       fragLoadingMaxRetry: 6,
       fragLoadingRetryDelay: 1000,
       manifestLoadingMaxRetry: 4,
@@ -788,13 +815,16 @@ function applyRoomState(state) {
   const upNextVisible = updateUpNextCard();
   updateSkipMarkerButton(upNextVisible);
 
-  // Drift correction (> 1.5s) when not buffering or seeking
-  if (!isSeeking && !isBuffering && video.readyState >= 1 && Math.abs(video.currentTime - targetPos) > 1.5) {
+  // Drift correction (> 3.5s) on room state updates without flushing HLS buffer unnecessarily
+  if (!isSeeking && !isBuffering && video.readyState >= 1 && Math.abs(video.currentTime - targetPos) > 3.5) {
+    video.playbackRate = 1.0;
     video.currentTime = targetPos;
+    lastHardSeekAt = Date.now();
   }
   if (state.playing && video.paused) {
     video.play().catch(() => {});
   } else if (!state.playing && !video.paused) {
+    video.playbackRate = 1.0;
     video.pause();
   }
   scheduleHudIdle();
@@ -816,6 +846,8 @@ function seekBy(deltaSec) {
   if (!currentState || !currentState.media || !canControl()) return;
   const dur = Number(currentState.media.duration_sec || video.duration || 0);
   const nextPos = Math.max(0, dur > 0 ? Math.min(dur, video.currentTime + deltaSec) : video.currentTime + deltaSec);
+  video.playbackRate = 1.0;
+  lastHardSeekAt = Date.now();
   updateScrubberVisuals(nextPos);
   sendAction({ type: "seek", position_sec: nextPos });
 }
@@ -1224,6 +1256,7 @@ if (isTouchDevice) {
       return;
     }
     const now = Date.now();
+    const wasHidden = appShell.classList.contains("hud-idle");
     const rect = video.getBoundingClientRect();
     const ratioX = rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0.5;
 
@@ -1243,11 +1276,15 @@ if (isTouchDevice) {
     }
 
     lastVideoTapAt = now;
+    if (wasHidden) {
+      // Revelar de inmediato al tocar pantalla con HUD oculto
+      clearHudIdle();
+      scheduleHudIdle();
+      return;
+    }
+
     singleTapTimer = setTimeout(() => {
-      if (appShell.classList.contains("hud-idle")) {
-        clearHudIdle();
-        scheduleHudIdle();
-      } else if (isZenMode || (currentState && currentState.playing)) {
+      if (isZenMode || (currentState && currentState.playing)) {
         clearTimeout(hudIdleTimer);
         appShell.classList.add("hud-idle");
       }
@@ -1393,10 +1430,12 @@ video.addEventListener("stalled", () => {
 function handlePlaybackReady() {
   if (!isBuffering) return;
   setBuffering(false);
+  video.playbackRate = 1.0;
   if (currentState && currentState.media && currentState.playing && !isSeeking) {
     const expected = computeExpectedPosition(currentState);
-    if (Math.abs(video.currentTime - expected) > 1.5) {
+    if (Math.abs(video.currentTime - expected) > 3.5) {
       video.currentTime = expected;
+      lastHardSeekAt = Date.now();
     }
   }
 }
@@ -1468,20 +1507,39 @@ window.addEventListener("keydown", (event) => {
   }
 });
 
-// Auto-sync drift correction every 5s (paused during buffering/seeking)
+// Auto-sync every 5s: smooth playbackRate catch-up to avoid flushing HLS buffer
 setInterval(() => {
-  if (!currentState || !currentState.media || !currentState.playing || isSeeking || isBuffering) return;
+  if (!currentState || !currentState.media || !currentState.playing || isSeeking || isBuffering) {
+    if (video.playbackRate !== 1.0) video.playbackRate = 1.0;
+    return;
+  }
   if (video.readyState < 2) return;
   const expected = computeExpectedPosition(currentState);
-  const drift = Math.abs(video.currentTime - expected);
-  if (drift > 1.5) {
-    video.currentTime = expected;
+  const diff = expected - video.currentTime;
+  const absDrift = Math.abs(diff);
+
+  if (absDrift < 0.7) {
+    if (video.playbackRate !== 1.0) video.playbackRate = 1.0;
+    return;
+  }
+
+  if (absDrift <= 4.0) {
+    const targetRate = diff > 0 ? 1.06 : 0.94;
+    if (video.playbackRate !== targetRate) video.playbackRate = targetRate;
     if (video.paused) {
       video.play().catch(() => {});
     }
-    if (drift > 2.5) {
-      showToast("Re-sincronizado con la sala");
+    return;
+  }
+
+  if (Date.now() - lastHardSeekAt > 12000) {
+    video.playbackRate = 1.0;
+    video.currentTime = expected;
+    lastHardSeekAt = Date.now();
+    if (video.paused) {
+      video.play().catch(() => {});
     }
+    showToast("Re-sincronizado con la sala");
   }
 }, 5000);
 

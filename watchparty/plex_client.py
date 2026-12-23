@@ -19,15 +19,15 @@ PLEX_PRODUCT = "Chiyo-Chan Watch Party"
 QUALITY_PRESETS: dict[str, dict[str, str]] = {
     "auto": {
         "label": "Auto (máx. 1080p)",
-        "maxVideoBitrate": "8000",
+        "maxVideoBitrate": "5000",
         "videoResolution": "1920x1080",
-        "videoQuality": "100",
+        "videoQuality": "85",
     },
     "1080p": {
-        "label": "1080p (8 Mbps)",
-        "maxVideoBitrate": "8000",
+        "label": "1080p (6 Mbps)",
+        "maxVideoBitrate": "6000",
         "videoResolution": "1920x1080",
-        "videoQuality": "100",
+        "videoQuality": "90",
     },
     "720p": {
         "label": "720p (3.5 Mbps)",
@@ -161,6 +161,7 @@ def normalize_plex_item(raw: dict[str, Any]) -> dict[str, Any]:
     media_list = raw.get("Media") or []
     media0 = media_list[0] if isinstance(media_list, list) and media_list and isinstance(media_list[0], dict) else {}
     video_height = _safe_int(media0.get("height")) or None
+    video_bitrate_kbps = _safe_int(media0.get("bitrate")) or None
     markers = extract_markers(raw)
 
     season_num = _safe_int(parent_idx, -1) if parent_idx is not None else None
@@ -188,6 +189,7 @@ def normalize_plex_item(raw: dict[str, Any]) -> dict[str, Any]:
         "episode_num": episode_num,
         "leaf_count": _safe_int(raw.get("leafCount")) or None,
         "video_height": video_height,
+        "video_bitrate_kbps": video_bitrate_kbps,
         "markers": markers,
         "part_id": part_id,
         "audio_streams": audio_streams,
@@ -209,11 +211,16 @@ def build_transcode_params(
     burn_subtitles: bool = False,
     quality: str = "auto",
     source_height: int | None = None,
+    source_bitrate_kbps: int | None = None,
 ) -> dict[str, str]:
-    """Parámetros compartidos entre /decision y /start.m3u8 (tope estricto de 1080p)."""
+    """Parámetros compartidos entre /decision y /start.m3u8 (tope estricto de 1080p y bitrate eficiente)."""
     preset_key = normalize_quality(quality)
     preset = QUALITY_PRESETS[preset_key]
-    force_transcode = preset_key != "auto" or (source_height is not None and source_height > 1080)
+    force_transcode = (
+        preset_key != "auto"
+        or (source_height is not None and source_height > 1080)
+        or (source_bitrate_kbps is not None and source_bitrate_kbps > 6500)
+    )
     return {
         "hasMDE": "1",
         "path": f"/library/metadata/{rating_key}",
@@ -251,6 +258,7 @@ def build_hls_relative_url(
     burn_subtitles: bool = False,
     quality: str = "auto",
     source_height: int | None = None,
+    source_bitrate_kbps: int | None = None,
 ) -> str:
     """Construye la ruta relativa HLS del transcoder universal de Plex."""
     params = build_transcode_params(
@@ -261,6 +269,7 @@ def build_hls_relative_url(
         burn_subtitles=burn_subtitles,
         quality=quality,
         source_height=source_height,
+        source_bitrate_kbps=source_bitrate_kbps,
     )
     return f"/video/:/transcode/universal/start.m3u8?{urlencode(params)}"
 
@@ -525,6 +534,7 @@ class PlexClient:
         burn_subtitles: bool = False,
         quality: str = "auto",
         source_height: int | None = None,
+        source_bitrate_kbps: int | None = None,
     ) -> bool:
         """Llama a /video/:/transcode/universal/decision antes de start.m3u8 (mejor estabilidad remota)."""
         self._require_configured()
@@ -536,6 +546,7 @@ class PlexClient:
             burn_subtitles=burn_subtitles,
             quality=quality,
             source_height=source_height,
+            source_bitrate_kbps=source_bitrate_kbps,
         )
         client = self._get_client()
         resp = await client.get("/video/:/transcode/universal/decision", params=params)
