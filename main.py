@@ -13,7 +13,16 @@ from config import settings
 from utils.db import Database
 from utils.llm_client import LLMClient
 
-PRIMARY_COGS: tuple[str, ...] = ("cogs.help", "cogs.music", "cogs.tts")
+PRIMARY_COGS: tuple[str, ...] = (
+    "cogs.help",
+    "cogs.music",
+    "cogs.tts",
+    "cogs.sleep",
+    "cogs.games",
+    "cogs.server_monitor",
+    "cogs.calendar_events",
+    "cogs.music_roast",
+)
 # Osaka ejecuta el worker de voz secundario para audio ducking de TTS sin duplicar slash commands.
 SECONDARY_COGS: tuple[str, ...] = ("cogs.osaka_tts",)
 

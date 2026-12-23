@@ -18,7 +18,8 @@
 ## Fase 1 — Progreso
 - [x] **Módulo 1: Música** (Chiyo-Chan / `BOT_ROLE=primary`)
   - `utils/audio.py`: subclase `ChiyoPlayer(wavelink.Player)` con control de volumen lógico y hooks listos para TTS (`duck` / `unduck` / `begin_tts_interrupt` / `end_tts_interrupt`) sin pelear por la conexión de voz.
-  - `cogs/music.py`: `/play` (búsqueda YouTube con fallback a SoundCloud, URLs directas, playlists y autocomplete), `/nowplaying` con botones interactivos (Pausa/Reanudar, Skip, Stop, Volumen -10%/+10%), `/queue` paginada, `/skip`, `/pause`, `/resume`, `/volumen`, `/loop` y `/stop`.
+  - `cogs/music.py`: `/conectar`, `/desconectar`, `/play` (búsqueda YouTube con fallback a SoundCloud, URLs directas, playlists y autocomplete), `/nowplaying` con botones interactivos (Pausa/Reanudar, Skip, Stop, Volumen -10%/+10%), `/queue` paginada, `/skip`, `/pause`, `/resume`, `/volumen`, `/loop` y `/stop`.
+  - Soporte multi-instancia completo en **VC #2 con Osaka**: `utils/music_helpers.py` compartido + tabla IPC `osaka_commands` en SQLite WAL (`utils/db.py`); cuando Chiyo-Chan está ocupada en VC #1, Osaka atiende tanto **música** (con su propio *Now Playing* rosa y botones nativos) como **TTS** en VC #2 sin duplicar slash commands.
   - Desconexión automática por inactividad (cola terminada o bot sola en canal de voz tras `MUSIC_INACTIVITY_SECONDS`, default `180s`).
   - `main.py`: conexión no bloqueante a `http://lavalink:2333` (`wavelink.Pool.connect`) y carga de `cogs.music` únicamente en `primary`.
   - `docker-compose.yml` / `lavalink/application.yml`: servicio interno `yt-cipher` en `chiyo-net` (`remoteCipher`, sin puertos expuestos) para resolver el descifrado JS de YouTube.
@@ -30,16 +31,43 @@
   - `cogs/tts.py`: `/tts <texto>`, `/tts-voz`, `/tts-voz-global` (Admin), `/tts-config` (consulta pública / edición Admin), `/tts-canal <agregar|quitar|listar>`, lectura automática en canales vinculados (`Message Content Intent`), colas FIFO acotadas por `(guild, vc)` (`TTS_MAX_QUEUE_SIZE=5` anti-spam), verificación estricta de VC, anuncio inteligente de emisor por apodo con umbral, delegación automática de VC1→VC2 a Osaka, detección de canal lleno (`user_limit`) para que Chiyo-Chan maneje música + TTS, y `HELP_METADATA` (`key="tts"`).
   - `cogs/osaka_tts.py` + `main.py`: Osaka ahora reproduce TTS vía **Lavalink v4** compartido (`la-pinguina-lavalink-secondary`, soporte nativo **DAVE E2EE** que arregla el silencio de `FFmpegPCMAudio`), con watchdog/autorrecuperación de sesión y timeout extendido (`TTS_OSAKA_IDLE_SECONDS=900` / `TTS_INACTIVITY_SECONDS=900`, 15 min).
   - Fallback seguro vía Lavalink `local: true` (`/data/tts_cache`) pausando y reanudando la pista actual en el mismo timestamp cuando Osaka no está disponible.
+- [x] **Módulo 3: Sleep Timer** (`Chiyo-Chan` / `BOT_ROLE=primary`)
+  - `cogs/sleep.py`: grupo `/sleep` con `/sleep iniciar <1-360>`, `/sleep estado` y `/sleep cancelar` (exclusivo de quien creó el timer), usando `ZoneInfo("America/Mexico_City")` (`CST`/`CDT`) y `HELP_METADATA` (`key="sleep"`).
+  - Desconexión **en seco** (sin aviso previo): limpia cola/estado TTS (`TTSCog.clear_vc_state`), detiene música/cola vía `MusicCog.stop_and_disconnect`, desconecta a todos en el VC (`move_to(None)` si hay permiso **Mover miembros**) y deja un registro silencioso (`silent=True`).
+  - Autocancelación si Chiyo-Chan se desconecta (`/stop` o manual) o si el canal de voz queda sin humanos.
+- [x] **Módulo 5: Ruleta colaborativa y Duelos 1v1** (`Chiyo-Chan` / `BOT_ROLE=primary`)
+  - `utils/games_logic.py`: lógica pura sin dependencias de Discord (`evaluate_rps`, `TicTacToeBoard`, `Connect4Board`).
+  - `cogs/games.py`: `/ruleta [titulo]` (modal multilínea, añadir entre varios, girar / quitar ganadora y girar / cerrar exclusivo del dueño) y `/duelo <ppt|gato|conecta4> @rival` con reto Aceptar/Rechazar, validación estricta de turnos/jugadores, temporizador por turno (`15s` Gato, `30s` Conecta 4), rendirse, timeouts limpios, revancha mutua y `HELP_METADATA` (`key="duelos"`).
+- [x] **Módulo 6: Alertas y Estado de Servidores** (`Chiyo-Chan` / `BOT_ROLE=primary`)
+  - `requirements.txt`: añadidos `mcstatus>=11.1.0` y `python-a2s>=1.4.0` (consultas salientes, sin agentes ni puertos nuevos).
+  - `utils/db.py`: tablas `game_servers` y `server_monitor_config` en SQLite WAL.
+  - `utils/server_query.py`: consultas asíncronas para Minecraft Java (`async_lookup`/`async_status`/fallback `async_query`), Minecraft Bedrock y Source/Steam (A2S), validación de `host:puerto` (IPv4/dominio/IPv6) y diff de estado/jugadores.
+  - `cogs/server_monitor.py`: `/status [nombre]`, `/server agregar|quitar|listar|alertas|panel`, polling configurable (`SERVER_MONITOR_INTERVAL_SECONDS=45`), anti-flap de 2 fallos antes de alertar offline, semilla silenciosa al arrancar, panel permanente auto-actualizable y `HELP_METADATA` (`key="servidores"`).
+- [x] **Módulos 10 y 11: Aniversario, Cumpleaños, Eventos y Festivos MX** (`Chiyo-Chan` / `BOT_ROLE=primary`)
+  - `requirements.txt`: añadido `holidays>=0.65`.
+  - `utils/db.py`: tablas `birthdays` y `calendar_config` en SQLite WAL (con deduplicación `last_announced_date`).
+  - `utils/calendar_mx.py`: festivos oficiales MX (`language="es"`), fechas culturales editables, manejo de `29/02`, puentes (lunes/viernes), cálculo de aniversario y mensajes contextuales cálidos (`SPECIAL_MESSAGES_MX` + `build_holiday_context_message`).
+  - `cogs/calendar_events.py`: `/cumple registrar|listar|borrar`, `/calendario hoy|proximos|canal|probar`, tarea matutina diaria en `America/Mexico_City` (`CALENDAR_DAILY_HOUR=9`, `CALENDAR_DAILY_MINUTE=0`), sin requerir `Server Members Intent`, y `HELP_METADATA` (`key="calendario"`).
+- [x] **Módulo 12: Stats Musicales y Roast Semanal/Mensual/Anual** (`Chiyo-Chan` / `BOT_ROLE=primary`)
+  - `utils/llm_client.py`: soporte opcional de `response_format` (con fallback si el proveedor lo rechaza) y reintentos con backoff ante `429` (`RateLimitError`).
+  - `utils/db.py`: tablas `music_roast_users` (columna `music_username` con migración automática desde `lastfm_username`), `music_roast_config`, `music_snapshots`, `roast_results` y `roast_awards` en SQLite WAL.
+  - `utils/listenbrainz.py`: cliente asíncrono público de **ListenBrainz** (gratis, **sin API key**, `Semaphore(3)`), fallback a `listens` recientes cuando ClickHouse devuelve `204` para cuentas nuevas, 9 categorías oficiales de roast + premios clásicos/inventados (`normalize_awards`, `build_annual_palmares`), llaves de periodo, extractor robusto de JSON, batching y resumen de patrones históricos acumulados.
+  - `cogs/music_roast.py`: todo unificado bajo `/roast`: `registrar|desvincular|stats|usuarios` (sin LLM, con asignación/retiro automático del rol `@Roasted`), `premios [usuario] [anio]` (vitrina personal o palmarés del servidor), `canal|ahora` (con `ROAST_OWNER_ID = 356635618090024964` hardcodeado en `/roast ahora` y ping `@Roasted` al publicar), premios clásicos + inventados por la IA guardados en `roast_awards`, **Palmarés del año** en el roast anual, scheduler automático en `America/Mexico_City` (semanal dom 21:00, mensual día 1 20:00, anual 31 dic 20:00), votación interactiva de categorías y `HELP_METADATA` (`key="roast"`).
+- [x] Comando `/ping` en `cogs/help.py` (latencia WebSocket + API).
 
 ## Pendientes — Fase 1 (v1 Completa)
 Antes de implementar módulos que listen/consulten todos los miembros, activar en el Discord Developer Portal (para Chiyo-Chan):
 - **Message Content Intent** (ya requerido desde Módulo 2 para `/tts-canal`).
-- **Server Members Intent** (requerido para cumpleaños, roles/permisos y monitoreo de miembros).
+- *(Opcional futuro)* **Server Members Intent** solo si algún módulo de Fase 2 lo necesita.
 
 Módulos pendientes en orden:
-1. Módulo 3: Sleep Timer (`/sleep <minutos>` y `/sleep cancelar`).
-2. Módulo 5: Ruleta colaborativa y duelos 1v1 (PPT, Gato, Conecta 4).
-3. Módulo 6: Alertas y estado de servidores (`mcstatus` / `python-a2s`).
-4. Módulos 10 y 11: Aniversario, cumpleaños, eventos y festivos MX (`holidays`).
-5. Módulo 12: Stats musicales (Last.fm / Navidrome) y roast mensual/anual con `utils/llm_client.py`.
-6. *(Opcional)* Habilitar `spotify: true` en `lavalink/application.yml` cuando se agreguen `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET`.
+1. *(Opcional)* Integrar Navidrome (Subsonic API) como fuente adicional en `cogs/music_roast.py`.
+2. *(Opcional)* Habilitar `spotify: true` en `lavalink/application.yml` cuando se agreguen `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET`.
+
+## Fase 2 — Ideas / Extras acordados
+- **Duelos externos permitidos (cero puertos públicos, cero riesgo de baneo):**
+  - **Lichess API** (`/duelo ajedrez`): links privados `urlWhite`/`urlBlack` y detección automática del ganador por stream HTTPS.
+  - **Pokémon Showdown** (WebSocket / *Random Battles* 1v1): detección automática del ganador (`|win|<user>`).
+  - **TETR.IO `.ttrm`** (replay JSON subido a Discord): validación de ganador + stats avanzadas (APM, PPS, VS score) y opcional reto 40L/Blitz con `ch.tetr.io/api`.
+- **Leaderboard local persistente en SQLite:** ranking de victorias/derrotas/empates por usuario en todos los juegos (nativos y externos), incluyendo métricas complejas (como APM/PPS/VS de TETR.IO) consultables desde Discord.
+- Módulos IA del roadmap: *The Archivist*, Periódico del servidor y Tribunal comunitario.

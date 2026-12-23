@@ -17,7 +17,7 @@ UPCOMING_MODULES: tuple[tuple[str, str, str], ...] = (
     ("duelos", "🎲 Ruleta y Duelos", "Ruleta colaborativa y duelos 1v1 (PPT, Gato, Conecta 4)."),
     ("servidores", "🖥️ Servidores", "Monitoreo y alertas de servidores Minecraft y Source/Steam."),
     ("calendario", "📅 Calendario MX", "Aniversario, cumpleaños, eventos y festivos de México."),
-    ("roast", "🔥 Roast Musical", "Stats de Last.fm / Navidrome y roast mensual/anual con IA."),
+    ("roast", "🔥 Roast Musical", "Stats de ListenBrainz (sin API key) y roast semanal/mensual/anual con IA."),
 )
 
 CHIYO_COLOR = discord.Color.from_rgb(244, 162, 97)

@@ -1,13 +1,16 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from typing import Any
 
-from openai import AsyncOpenAI
+from openai import AsyncOpenAI, BadRequestError, RateLimitError
 
 from config import settings
 
 logger = logging.getLogger(__name__)
+
+_RATE_LIMIT_BACKOFFS: tuple[float, ...] = (5.0, 12.0)
 
 
 class LLMClient:
@@ -51,6 +54,7 @@ class LLMClient:
         model: str | None = None,
         temperature: float = 0.8,
         max_tokens: int | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> str:
         """Envía una conversación a /chat/completions y retorna el texto de respuesta."""
         client = self._get_client()
@@ -63,8 +67,40 @@ class LLMClient:
         }
         if max_tokens is not None:
             kwargs["max_tokens"] = max_tokens
+        if response_format is not None:
+            kwargs["response_format"] = response_format
 
-        response = await client.chat.completions.create(**kwargs)
+        dropped_response_format = False
+        attempt = 0
+        while True:
+            try:
+                response = await client.chat.completions.create(**kwargs)
+                break
+            except BadRequestError as exc:
+                if "response_format" in kwargs and not dropped_response_format:
+                    dropped_response_format = True
+                    kwargs.pop("response_format", None)
+                    logger.warning(
+                        "Proveedor LLM rechazó response_format (%s); reintentando sin él.",
+                        exc,
+                    )
+                    continue
+                raise
+            except RateLimitError as exc:
+                if attempt >= len(_RATE_LIMIT_BACKOFFS):
+                    raise
+                delay = _RATE_LIMIT_BACKOFFS[attempt]
+                attempt += 1
+                logger.warning(
+                    "LLM rate limit (429) en %s; reintentando en %.1fs (%d/%d): %s",
+                    target_model,
+                    delay,
+                    attempt,
+                    len(_RATE_LIMIT_BACKOFFS),
+                    exc,
+                )
+                await asyncio.sleep(delay)
+
         content = response.choices[0].message.content if response.choices else None
         return (content or "").strip()
 
@@ -76,6 +112,7 @@ class LLMClient:
         model: str | None = None,
         temperature: float = 0.8,
         max_tokens: int | None = None,
+        response_format: dict[str, Any] | None = None,
     ) -> str:
         """Atajo para una consulta simple con prompt de sistema opcional."""
         messages: list[dict[str, Any]] = []
@@ -87,6 +124,7 @@ class LLMClient:
             model=model,
             temperature=temperature,
             max_tokens=max_tokens,
+            response_format=response_format,
         )
 
     async def close(self) -> None:

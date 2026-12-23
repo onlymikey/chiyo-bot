@@ -51,6 +51,10 @@ class Settings:
     tts_inactivity_seconds: int
     tts_osaka_idle_seconds: int
     tts_speaker_repeat_threshold: int
+    server_monitor_interval_seconds: int
+    server_query_timeout_seconds: float
+    calendar_daily_hour: int
+    calendar_daily_minute: int
     lastfm_api_key: str
     llm_base_url: str
     llm_api_key: str
@@ -105,13 +109,25 @@ class Settings:
             tts_speaker_repeat_threshold=max(
                 1, min(20, int(os.getenv("TTS_SPEAKER_REPEAT_THRESHOLD", "4").strip()))
             ),
+            server_monitor_interval_seconds=max(
+                15, min(600, int(os.getenv("SERVER_MONITOR_INTERVAL_SECONDS", "45").strip()))
+            ),
+            server_query_timeout_seconds=max(
+                1.5, min(15.0, float(os.getenv("SERVER_QUERY_TIMEOUT_SECONDS", "5.0").strip()))
+            ),
+            calendar_daily_hour=max(
+                0, min(23, int(os.getenv("CALENDAR_DAILY_HOUR", "9").strip()))
+            ),
+            calendar_daily_minute=max(
+                0, min(59, int(os.getenv("CALENDAR_DAILY_MINUTE", "0").strip()))
+            ),
             lastfm_api_key=os.getenv("LASTFM_API_KEY", "").strip(),
             llm_base_url=os.getenv(
                 "LLM_BASE_URL",
                 "https://generativelanguage.googleapis.com/v1beta/openai/",
             ).strip(),
             llm_api_key=os.getenv("LLM_API_KEY", "").strip(),
-            llm_model=os.getenv("LLM_MODEL", "gemini-2.5-flash").strip(),
+            llm_model=os.getenv("LLM_MODEL", "gemini-3.8-flash").strip(),
         )
 
     @property

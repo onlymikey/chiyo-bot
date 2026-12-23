@@ -9,6 +9,7 @@ from typing import Any
 import aiosqlite
 
 logger = logging.getLogger(__name__)
+_UNSET: Any = object()
 
 
 class Database:
@@ -109,6 +110,166 @@ class Database:
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS osaka_commands (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                voice_channel_id INTEGER NOT NULL,
+                text_channel_id INTEGER NOT NULL,
+                action TEXT NOT NULL,
+                payload TEXT NOT NULL,
+                status TEXT NOT NULL,
+                result TEXT,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS game_servers (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                address TEXT NOT NULL,
+                server_type TEXT NOT NULL,
+                created_by INTEGER,
+                created_at TEXT NOT NULL,
+                UNIQUE(guild_id, name COLLATE NOCASE)
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS server_monitor_config (
+                guild_id INTEGER PRIMARY KEY,
+                alert_channel_id INTEGER,
+                panel_channel_id INTEGER,
+                panel_message_id INTEGER,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS birthdays (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                display_name TEXT NOT NULL,
+                day INTEGER NOT NULL,
+                month INTEGER NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (guild_id, user_id)
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS calendar_config (
+                guild_id INTEGER PRIMARY KEY,
+                announce_channel_id INTEGER,
+                last_announced_date TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS music_roast_users (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                display_name TEXT NOT NULL,
+                music_username TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (guild_id, user_id)
+            )
+            """
+        )
+        # Migración segura si la tabla se creó antes con la columna lastfm_username.
+        async with conn.execute("PRAGMA table_info(music_roast_users);") as cursor:
+            mr_cols = {str(row[1]) for row in await cursor.fetchall()}
+        if "lastfm_username" in mr_cols and "music_username" not in mr_cols:
+            await conn.execute(
+                "ALTER TABLE music_roast_users RENAME COLUMN lastfm_username TO music_username;"
+            )
+            logger.info("Migración SQLite: music_roast_users.lastfm_username -> music_username")
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS music_roast_config (
+                guild_id INTEGER PRIMARY KEY,
+                channel_id INTEGER,
+                roast_role_id INTEGER,
+                last_weekly_key TEXT,
+                last_monthly_key TEXT,
+                last_annual_key TEXT,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        # Migración segura para bases creadas antes de agregar roast_role_id.
+        async with conn.execute("PRAGMA table_info(music_roast_config);") as cursor:
+            mrc_cols = {str(row[1]) for row in await cursor.fetchall()}
+        if "roast_role_id" not in mrc_cols:
+            await conn.execute(
+                "ALTER TABLE music_roast_config ADD COLUMN roast_role_id INTEGER;"
+            )
+            logger.info("Migración SQLite: agregada columna music_roast_config.roast_role_id")
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS music_snapshots (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                period_type TEXT NOT NULL,
+                period_key TEXT NOT NULL,
+                top_artists_json TEXT NOT NULL,
+                top_tracks_json TEXT NOT NULL,
+                total_plays INTEGER NOT NULL,
+                created_at TEXT NOT NULL,
+                UNIQUE(guild_id, user_id, period_type, period_key)
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS roast_results (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                display_name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                period_type TEXT NOT NULL,
+                period_key TEXT NOT NULL,
+                month INTEGER NOT NULL,
+                year INTEGER NOT NULL,
+                votes INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL,
+                UNIQUE(guild_id, category, period_type, period_key)
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS roast_awards (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                display_name TEXT NOT NULL,
+                period_type TEXT NOT NULL,
+                period_key TEXT NOT NULL,
+                category_name TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE INDEX IF NOT EXISTS idx_roast_awards_lookup
+            ON roast_awards (guild_id, period_type, period_key, user_id)
             """
         )
         await conn.commit()
@@ -430,3 +591,729 @@ class Database:
             (now_iso, cutoff_iso),
         )
         return cursor.rowcount or 0
+
+    # ------------------------------------------------------------------
+    # Helpers IPC para comandos de música/voz delegados a Osaka (VC #2)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _decode_osaka_cmd_row(row: aiosqlite.Row) -> dict[str, Any]:
+        raw_payload = row["payload"]
+        raw_result = row["result"]
+        return {
+            "id": int(row["id"]),
+            "guild_id": int(row["guild_id"]),
+            "voice_channel_id": int(row["voice_channel_id"]),
+            "text_channel_id": int(row["text_channel_id"]),
+            "action": str(row["action"]),
+            "payload": json.loads(str(raw_payload)) if raw_payload else {},
+            "status": str(row["status"]),
+            "result": json.loads(str(raw_result)) if raw_result else None,
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    async def create_osaka_command(
+        self,
+        guild_id: int,
+        voice_channel_id: int,
+        text_channel_id: int,
+        action: str,
+        payload: dict[str, Any],
+        now_iso: str,
+    ) -> int:
+        cursor = await self.execute(
+            """
+            INSERT INTO osaka_commands (
+                guild_id, voice_channel_id, text_channel_id, action, payload, status, result, created_at, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, 'pending', NULL, ?, ?)
+            """,
+            (
+                guild_id,
+                voice_channel_id,
+                text_channel_id,
+                action,
+                json.dumps(payload),
+                now_iso,
+                now_iso,
+            ),
+        )
+        return int(cursor.lastrowid or 0)
+
+    async def claim_next_osaka_command(self, now_iso: str) -> dict[str, Any] | None:
+        conn = self._require_conn()
+        async with self._write_lock:
+            async with conn.execute(
+                """
+                SELECT id, guild_id, voice_channel_id, text_channel_id, action, payload, status, result, created_at, updated_at
+                FROM osaka_commands
+                WHERE status = 'pending'
+                ORDER BY id ASC
+                LIMIT 1
+                """
+            ) as cursor:
+                row = await cursor.fetchone()
+            if row is None:
+                return None
+
+            cmd_id = int(row["id"])
+            await conn.execute(
+                """
+                UPDATE osaka_commands
+                SET status = 'running', updated_at = ?
+                WHERE id = ? AND status = 'pending'
+                """,
+                (now_iso, cmd_id),
+            )
+            await conn.commit()
+            data = self._decode_osaka_cmd_row(row)
+            data["status"] = "running"
+            data["updated_at"] = now_iso
+            return data
+
+    async def complete_osaka_command(
+        self,
+        cmd_id: int,
+        status: str,
+        result: dict[str, Any],
+        now_iso: str,
+    ) -> None:
+        await self.execute(
+            """
+            UPDATE osaka_commands
+            SET status = ?, result = ?, updated_at = ?
+            WHERE id = ?
+            """,
+            (status, json.dumps(result), now_iso, cmd_id),
+        )
+
+    async def get_osaka_command(self, cmd_id: int) -> dict[str, Any] | None:
+        row = await self.fetchone(
+            """
+            SELECT id, guild_id, voice_channel_id, text_channel_id, action, payload, status, result, created_at, updated_at
+            FROM osaka_commands
+            WHERE id = ?
+            """,
+            (cmd_id,),
+        )
+        return self._decode_osaka_cmd_row(row) if row is not None else None
+
+    async def fail_stale_osaka_commands(self, cutoff_iso: str, now_iso: str) -> int:
+        cursor = await self.execute(
+            """
+            UPDATE osaka_commands
+            SET status = 'failed', result = ?, updated_at = ?
+            WHERE status IN ('pending', 'running') AND updated_at < ?
+            """,
+            (json.dumps({"ok": False, "message": "Comando expirado"}), now_iso, cutoff_iso),
+        )
+        return cursor.rowcount or 0
+
+    # ------------------------------------------------------------------
+    # Helpers de Monitoreo de Servidores (Módulo 6)
+    # ------------------------------------------------------------------
+
+    async def add_game_server(
+        self,
+        guild_id: int,
+        name: str,
+        address: str,
+        server_type: str,
+        created_by: int | None,
+        created_at: str,
+    ) -> bool:
+        cursor = await self.execute(
+            """
+            INSERT OR IGNORE INTO game_servers (guild_id, name, address, server_type, created_by, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (guild_id, name.strip(), address.strip(), server_type.strip(), created_by, created_at),
+        )
+        return (cursor.rowcount or 0) > 0
+
+    async def remove_game_server(self, guild_id: int, name: str) -> bool:
+        cursor = await self.execute(
+            """
+            DELETE FROM game_servers
+            WHERE guild_id = ? AND name = ? COLLATE NOCASE
+            """,
+            (guild_id, name.strip()),
+        )
+        return (cursor.rowcount or 0) > 0
+
+    async def list_game_servers(self, guild_id: int) -> list[dict[str, Any]]:
+        rows = await self.fetchall(
+            """
+            SELECT id, guild_id, name, address, server_type, created_by, created_at
+            FROM game_servers
+            WHERE guild_id = ?
+            ORDER BY name COLLATE NOCASE ASC
+            """,
+            (guild_id,),
+        )
+        return [dict(r) for r in rows]
+
+    async def list_all_game_servers(self) -> list[dict[str, Any]]:
+        rows = await self.fetchall(
+            """
+            SELECT id, guild_id, name, address, server_type, created_by, created_at
+            FROM game_servers
+            ORDER BY guild_id ASC, name COLLATE NOCASE ASC
+            """
+        )
+        return [dict(r) for r in rows]
+
+    async def get_server_monitor_config(self, guild_id: int) -> dict[str, int | None]:
+        row = await self.fetchone(
+            """
+            SELECT alert_channel_id, panel_channel_id, panel_message_id
+            FROM server_monitor_config
+            WHERE guild_id = ?
+            """,
+            (guild_id,),
+        )
+        if row is None:
+            return {
+                "alert_channel_id": None,
+                "panel_channel_id": None,
+                "panel_message_id": None,
+            }
+        return {
+            "alert_channel_id": int(row["alert_channel_id"]) if row["alert_channel_id"] is not None else None,
+            "panel_channel_id": int(row["panel_channel_id"]) if row["panel_channel_id"] is not None else None,
+            "panel_message_id": int(row["panel_message_id"]) if row["panel_message_id"] is not None else None,
+        }
+
+    async def update_server_monitor_config(
+        self,
+        guild_id: int,
+        *,
+        updated_at: str,
+        alert_channel_id: int | None = _UNSET,
+        panel_channel_id: int | None = _UNSET,
+        panel_message_id: int | None = _UNSET,
+    ) -> dict[str, int | None]:
+        current = await self.get_server_monitor_config(guild_id)
+        new_alert = current["alert_channel_id"] if alert_channel_id is _UNSET else alert_channel_id
+        new_panel_ch = current["panel_channel_id"] if panel_channel_id is _UNSET else panel_channel_id
+        new_panel_msg = current["panel_message_id"] if panel_message_id is _UNSET else panel_message_id
+
+        await self.execute(
+            """
+            INSERT INTO server_monitor_config (
+                guild_id, alert_channel_id, panel_channel_id, panel_message_id, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                alert_channel_id = excluded.alert_channel_id,
+                panel_channel_id = excluded.panel_channel_id,
+                panel_message_id = excluded.panel_message_id,
+                updated_at = excluded.updated_at
+            """,
+            (guild_id, new_alert, new_panel_ch, new_panel_msg, updated_at),
+        )
+        return {
+            "alert_channel_id": new_alert,
+            "panel_channel_id": new_panel_ch,
+            "panel_message_id": new_panel_msg,
+        }
+
+    # ------------------------------------------------------------------
+    # Helpers de Calendario, Cumpleaños y Aniversario (Módulos 10 y 11)
+    # ------------------------------------------------------------------
+
+    async def set_birthday(
+        self,
+        guild_id: int,
+        user_id: int,
+        display_name: str,
+        day: int,
+        month: int,
+        updated_at: str,
+    ) -> None:
+        await self.execute(
+            """
+            INSERT INTO birthdays (guild_id, user_id, display_name, day, month, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                day = excluded.day,
+                month = excluded.month,
+                updated_at = excluded.updated_at
+            """,
+            (guild_id, user_id, display_name, day, month, updated_at),
+        )
+
+    async def delete_birthday(self, guild_id: int, user_id: int) -> bool:
+        cursor = await self.execute(
+            "DELETE FROM birthdays WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        return (cursor.rowcount or 0) > 0
+
+    async def list_birthdays(self, guild_id: int) -> list[dict[str, Any]]:
+        rows = await self.fetchall(
+            """
+            SELECT guild_id, user_id, display_name, day, month, updated_at
+            FROM birthdays
+            WHERE guild_id = ?
+            ORDER BY month ASC, day ASC, display_name COLLATE NOCASE ASC
+            """,
+            (guild_id,),
+        )
+        return [dict(r) for r in rows]
+
+    async def get_calendar_config(self, guild_id: int) -> dict[str, Any]:
+        row = await self.fetchone(
+            """
+            SELECT guild_id, announce_channel_id, last_announced_date
+            FROM calendar_config
+            WHERE guild_id = ?
+            """,
+            (guild_id,),
+        )
+        if row is None:
+            return {
+                "guild_id": guild_id,
+                "announce_channel_id": None,
+                "last_announced_date": None,
+            }
+        return {
+            "guild_id": int(row["guild_id"]),
+            "announce_channel_id": (
+                int(row["announce_channel_id"]) if row["announce_channel_id"] is not None else None
+            ),
+            "last_announced_date": (
+                str(row["last_announced_date"]) if row["last_announced_date"] is not None else None
+            ),
+        }
+
+    async def update_calendar_config(
+        self,
+        guild_id: int,
+        *,
+        updated_at: str,
+        announce_channel_id: int | None = _UNSET,
+        last_announced_date: str | None = _UNSET,
+    ) -> dict[str, Any]:
+        current = await self.get_calendar_config(guild_id)
+        new_channel = (
+            current["announce_channel_id"]
+            if announce_channel_id is _UNSET
+            else announce_channel_id
+        )
+        new_last_date = (
+            current["last_announced_date"]
+            if last_announced_date is _UNSET
+            else last_announced_date
+        )
+        await self.execute(
+            """
+            INSERT INTO calendar_config (guild_id, announce_channel_id, last_announced_date, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                announce_channel_id = excluded.announce_channel_id,
+                last_announced_date = excluded.last_announced_date,
+                updated_at = excluded.updated_at
+            """,
+            (guild_id, new_channel, new_last_date, updated_at),
+        )
+        return {
+            "guild_id": guild_id,
+            "announce_channel_id": new_channel,
+            "last_announced_date": new_last_date,
+        }
+
+    async def list_calendar_configs(self) -> list[dict[str, Any]]:
+        rows = await self.fetchall(
+            """
+            SELECT guild_id, announce_channel_id, last_announced_date
+            FROM calendar_config
+            WHERE announce_channel_id IS NOT NULL
+            """
+        )
+        return [
+            {
+                "guild_id": int(r["guild_id"]),
+                "announce_channel_id": int(r["announce_channel_id"]),
+                "last_announced_date": (
+                    str(row_val) if (row_val := r["last_announced_date"]) is not None else None
+                ),
+            }
+            for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # Helpers de Stats Musicales y Roast (Módulo 12)
+    # ------------------------------------------------------------------
+
+    async def set_music_roast_user(
+        self,
+        guild_id: int,
+        user_id: int,
+        display_name: str,
+        music_username: str,
+        updated_at: str,
+    ) -> None:
+        await self.execute(
+            """
+            INSERT INTO music_roast_users (guild_id, user_id, display_name, music_username, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                display_name = excluded.display_name,
+                music_username = excluded.music_username,
+                updated_at = excluded.updated_at
+            """,
+            (guild_id, user_id, display_name.strip(), music_username.strip(), updated_at),
+        )
+
+    async def delete_music_roast_user(self, guild_id: int, user_id: int) -> bool:
+        cursor = await self.execute(
+            "DELETE FROM music_roast_users WHERE guild_id = ? AND user_id = ?",
+            (guild_id, user_id),
+        )
+        return (cursor.rowcount or 0) > 0
+
+    async def get_music_roast_user(self, guild_id: int, user_id: int) -> dict[str, Any] | None:
+        row = await self.fetchone(
+            """
+            SELECT guild_id, user_id, display_name, music_username, updated_at
+            FROM music_roast_users
+            WHERE guild_id = ? AND user_id = ?
+            """,
+            (guild_id, user_id),
+        )
+        return dict(row) if row is not None else None
+
+    async def list_music_roast_users(self, guild_id: int) -> list[dict[str, Any]]:
+        rows = await self.fetchall(
+            """
+            SELECT guild_id, user_id, display_name, music_username, updated_at
+            FROM music_roast_users
+            WHERE guild_id = ?
+            ORDER BY display_name COLLATE NOCASE ASC
+            """,
+            (guild_id,),
+        )
+        return [dict(r) for r in rows]
+
+    async def get_music_roast_config(self, guild_id: int) -> dict[str, Any]:
+        row = await self.fetchone(
+            """
+            SELECT guild_id, channel_id, roast_role_id, last_weekly_key, last_monthly_key, last_annual_key
+            FROM music_roast_config
+            WHERE guild_id = ?
+            """,
+            (guild_id,),
+        )
+        if row is None:
+            return {
+                "guild_id": guild_id,
+                "channel_id": None,
+                "roast_role_id": None,
+                "last_weekly_key": None,
+                "last_monthly_key": None,
+                "last_annual_key": None,
+            }
+        return {
+            "guild_id": int(row["guild_id"]),
+            "channel_id": int(row["channel_id"]) if row["channel_id"] is not None else None,
+            "roast_role_id": int(row["roast_role_id"]) if row["roast_role_id"] is not None else None,
+            "last_weekly_key": str(row["last_weekly_key"]) if row["last_weekly_key"] is not None else None,
+            "last_monthly_key": str(row["last_monthly_key"]) if row["last_monthly_key"] is not None else None,
+            "last_annual_key": str(row["last_annual_key"]) if row["last_annual_key"] is not None else None,
+        }
+
+    async def update_music_roast_config(
+        self,
+        guild_id: int,
+        *,
+        updated_at: str,
+        channel_id: int | None = _UNSET,
+        roast_role_id: int | None = _UNSET,
+        last_weekly_key: str | None = _UNSET,
+        last_monthly_key: str | None = _UNSET,
+        last_annual_key: str | None = _UNSET,
+    ) -> dict[str, Any]:
+        current = await self.get_music_roast_config(guild_id)
+        new_channel = current["channel_id"] if channel_id is _UNSET else channel_id
+        new_role = current["roast_role_id"] if roast_role_id is _UNSET else roast_role_id
+        new_weekly = current["last_weekly_key"] if last_weekly_key is _UNSET else last_weekly_key
+        new_monthly = current["last_monthly_key"] if last_monthly_key is _UNSET else last_monthly_key
+        new_annual = current["last_annual_key"] if last_annual_key is _UNSET else last_annual_key
+
+        await self.execute(
+            """
+            INSERT INTO music_roast_config (
+                guild_id, channel_id, roast_role_id, last_weekly_key, last_monthly_key, last_annual_key, updated_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                channel_id = excluded.channel_id,
+                roast_role_id = excluded.roast_role_id,
+                last_weekly_key = excluded.last_weekly_key,
+                last_monthly_key = excluded.last_monthly_key,
+                last_annual_key = excluded.last_annual_key,
+                updated_at = excluded.updated_at
+            """,
+            (guild_id, new_channel, new_role, new_weekly, new_monthly, new_annual, updated_at),
+        )
+        return {
+            "guild_id": guild_id,
+            "channel_id": new_channel,
+            "roast_role_id": new_role,
+            "last_weekly_key": new_weekly,
+            "last_monthly_key": new_monthly,
+            "last_annual_key": new_annual,
+        }
+
+    async def list_music_roast_configs(self) -> list[dict[str, Any]]:
+        rows = await self.fetchall(
+            """
+            SELECT guild_id, channel_id, roast_role_id, last_weekly_key, last_monthly_key, last_annual_key
+            FROM music_roast_config
+            WHERE channel_id IS NOT NULL
+            """
+        )
+        return [
+            {
+                "guild_id": int(r["guild_id"]),
+                "channel_id": int(r["channel_id"]),
+                "roast_role_id": int(r["roast_role_id"]) if r["roast_role_id"] is not None else None,
+                "last_weekly_key": str(r["last_weekly_key"]) if r["last_weekly_key"] is not None else None,
+                "last_monthly_key": str(r["last_monthly_key"]) if r["last_monthly_key"] is not None else None,
+                "last_annual_key": str(r["last_annual_key"]) if r["last_annual_key"] is not None else None,
+            }
+            for r in rows
+        ]
+
+    async def upsert_music_snapshot(
+        self,
+        guild_id: int,
+        user_id: int,
+        period_type: str,
+        period_key: str,
+        top_artists: list[dict[str, Any]],
+        top_tracks: list[dict[str, Any]],
+        total_plays: int,
+        created_at: str,
+    ) -> None:
+        await self.execute(
+            """
+            INSERT INTO music_snapshots (
+                guild_id, user_id, period_type, period_key,
+                top_artists_json, top_tracks_json, total_plays, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, user_id, period_type, period_key) DO UPDATE SET
+                top_artists_json = excluded.top_artists_json,
+                top_tracks_json = excluded.top_tracks_json,
+                total_plays = excluded.total_plays,
+                created_at = excluded.created_at
+            """,
+            (
+                guild_id,
+                user_id,
+                period_type,
+                period_key,
+                json.dumps(top_artists, ensure_ascii=False),
+                json.dumps(top_tracks, ensure_ascii=False),
+                int(total_plays),
+                created_at,
+            ),
+        )
+
+    async def list_music_snapshots(
+        self,
+        guild_id: int,
+        *,
+        period_type: str | None = None,
+        since_iso: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["guild_id = ?"]
+        params: list[Any] = [guild_id]
+        if period_type is not None:
+            clauses.append("period_type = ?")
+            params.append(period_type)
+        if since_iso is not None:
+            clauses.append("created_at >= ?")
+            params.append(since_iso)
+        where_sql = " AND ".join(clauses)
+        rows = await self.fetchall(
+            f"""
+            SELECT id, guild_id, user_id, period_type, period_key,
+                   top_artists_json, top_tracks_json, total_plays, created_at
+            FROM music_snapshots
+            WHERE {where_sql}
+            ORDER BY created_at ASC, id ASC
+            """,
+            tuple(params),
+        )
+        result: list[dict[str, Any]] = []
+        for r in rows:
+            result.append(
+                {
+                    "id": int(r["id"]),
+                    "guild_id": int(r["guild_id"]),
+                    "user_id": int(r["user_id"]),
+                    "period_type": str(r["period_type"]),
+                    "period_key": str(r["period_key"]),
+                    "top_artists": json.loads(str(r["top_artists_json"])) if r["top_artists_json"] else [],
+                    "top_tracks": json.loads(str(r["top_tracks_json"])) if r["top_tracks_json"] else [],
+                    "total_plays": int(r["total_plays"]),
+                    "created_at": str(r["created_at"]),
+                }
+            )
+        return result
+
+    async def upsert_roast_result(
+        self,
+        guild_id: int,
+        user_id: int,
+        display_name: str,
+        category: str,
+        period_type: str,
+        period_key: str,
+        month: int,
+        year: int,
+        votes: int,
+        created_at: str,
+    ) -> None:
+        await self.execute(
+            """
+            INSERT INTO roast_results (
+                guild_id, user_id, display_name, category,
+                period_type, period_key, month, year, votes, created_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, category, period_type, period_key) DO UPDATE SET
+                user_id = excluded.user_id,
+                display_name = excluded.display_name,
+                month = excluded.month,
+                year = excluded.year,
+                votes = excluded.votes,
+                created_at = excluded.created_at
+            """,
+            (
+                guild_id,
+                user_id,
+                display_name.strip(),
+                category,
+                period_type,
+                period_key,
+                int(month),
+                int(year),
+                int(votes),
+                created_at,
+            ),
+        )
+
+    async def list_roast_results(
+        self,
+        guild_id: int,
+        *,
+        year: int | None = None,
+        period_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["guild_id = ?"]
+        params: list[Any] = [guild_id]
+        if year is not None:
+            clauses.append("year = ?")
+            params.append(int(year))
+        if period_type is not None:
+            clauses.append("period_type = ?")
+            params.append(period_type)
+        where_sql = " AND ".join(clauses)
+        rows = await self.fetchall(
+            f"""
+            SELECT id, guild_id, user_id, display_name, category,
+                   period_type, period_key, month, year, votes, created_at
+            FROM roast_results
+            WHERE {where_sql}
+            ORDER BY year DESC, month DESC, period_key DESC, category ASC
+            """,
+            tuple(params),
+        )
+        return [dict(r) for r in rows]
+
+    async def replace_roast_awards(
+        self,
+        guild_id: int,
+        period_type: str,
+        period_key: str,
+        awards: list[dict[str, Any]],
+        created_at: str,
+    ) -> int:
+        """Reemplaza atómicamente los premios de un periodo específico para evitar duplicados al re-ejecutar."""
+        conn = self._require_conn()
+        async with self._write_lock:
+            await conn.execute(
+                """
+                DELETE FROM roast_awards
+                WHERE guild_id = ? AND period_type = ? AND period_key = ?
+                """,
+                (guild_id, period_type, period_key),
+            )
+            rows_to_insert = [
+                (
+                    guild_id,
+                    int(a["user_id"]),
+                    str(a["display_name"]).strip(),
+                    period_type,
+                    period_key,
+                    str(a["category_name"]).strip(),
+                    str(a["reason"]).strip(),
+                    created_at,
+                )
+                for a in awards
+            ]
+            if rows_to_insert:
+                await conn.executemany(
+                    """
+                    INSERT INTO roast_awards (
+                        guild_id, user_id, display_name, period_type,
+                        period_key, category_name, reason, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    rows_to_insert,
+                )
+            await conn.commit()
+            return len(rows_to_insert)
+
+    async def list_roast_awards(
+        self,
+        guild_id: int,
+        *,
+        user_id: int | None = None,
+        year: int | None = None,
+        period_type: str | None = None,
+        exclude_period_type: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses = ["guild_id = ?"]
+        params: list[Any] = [guild_id]
+        if user_id is not None:
+            clauses.append("user_id = ?")
+            params.append(int(user_id))
+        if year is not None:
+            clauses.append("period_key LIKE ?")
+            params.append(f"{int(year)}%")
+        if period_type is not None:
+            clauses.append("period_type = ?")
+            params.append(period_type)
+        if exclude_period_type is not None:
+            clauses.append("period_type != ?")
+            params.append(exclude_period_type)
+        where_sql = " AND ".join(clauses)
+        rows = await self.fetchall(
+            f"""
+            SELECT id, guild_id, user_id, display_name, period_type,
+                   period_key, category_name, reason, created_at
+            FROM roast_awards
+            WHERE {where_sql}
+            ORDER BY created_at DESC, id DESC
+            """,
+            tuple(params),
+        )
+        return [dict(r) for r in rows]

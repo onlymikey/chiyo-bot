@@ -195,6 +195,22 @@ class TTSCog(commands.Cog):
         self._queues.clear()
         self._speaker_states.clear()
 
+    def clear_vc_state(self, guild_id: int, voice_channel_id: int) -> int:
+        """Limpia mensajes TTS en espera y estado de emisor para un canal de voz."""
+        key = (guild_id, voice_channel_id)
+        drained = 0
+        queue = self._queues.get(key)
+        if queue is not None:
+            while True:
+                try:
+                    queue.get_nowait()
+                    queue.task_done()
+                    drained += 1
+                except asyncio.QueueEmpty:
+                    break
+        self._speaker_states.pop(key, None)
+        return drained
+
     async def _get_auto_channels(self, guild_id: int) -> set[int]:
         if guild_id not in self._auto_channels:
             channels = await self.bot.db.list_tts_channels(guild_id)  # type: ignore[attr-defined]
@@ -313,7 +329,7 @@ class TTSCog(commands.Cog):
         if age > OSAKA_HEARTBEAT_MAX_AGE_SECONDS or age < -60:
             return False
 
-        if status != "idle" and status != f"busy:{target_vc.id}":
+        if status not in ("idle", f"busy:{target_vc.id}", f"music:{target_vc.id}"):
             return False
 
         osaka_uid_raw = await db.get_meta("osaka_user_id")
