@@ -33,9 +33,11 @@ services:
 
   chiyo-bot:
     build: .
-    image: chiyo-bot:latest
+    image: ghcr.io/onlymikey/chiyo-bot:latest
     container_name: chiyo-bot
     restart: unless-stopped
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     depends_on:
       - lavalink
     env_file:
@@ -57,9 +59,11 @@ services:
 
   osaka-bot:
     build: .
-    image: chiyo-bot:latest
+    image: ghcr.io/onlymikey/chiyo-bot:latest
     container_name: osaka-bot
     restart: unless-stopped
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     depends_on:
       - lavalink
       - chiyo-bot
@@ -82,9 +86,11 @@ services:
 
   watchparty:
     build: ./watchparty
-    image: chiyo-watchparty:latest
+    image: ghcr.io/onlymikey/chiyo-watchparty:latest
     container_name: chiyo-watchparty
     restart: unless-stopped
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
     env_file:
       - .env
     environment:
@@ -97,6 +103,19 @@ services:
       - ./data:/app/data
     networks:
       - chiyo-net
+
+  watchtower:
+    image: nickfedor/watchtower:latest
+    container_name: chiyo-watchtower
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    environment:
+      - TZ=${TIMEZONE:-America/Mexico_City}
+      - WATCHTOWER_LABEL_ENABLE=true
+      - WATCHTOWER_CLEANUP=true
+      - WATCHTOWER_POLL_INTERVAL=120
+      - WATCHTOWER_ROLLING_RESTART=true
 
   cloudflared:
     image: cloudflare/cloudflared:latest

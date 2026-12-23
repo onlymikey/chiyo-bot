@@ -1,56 +1,34 @@
-# Despliegue automático con GitHub Actions (Tailscale + SSH)
+# Despliegue automático con GitHub Actions → GHCR + Watchtower
 
-El workflow [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) se ejecuta en cada `git push` a `main` (y manualmente con `workflow_dispatch`):
+El workflow [`.github/workflows/deploy.yml`](../.github/workflows/deploy.yml) publica imágenes Docker en **GitHub Container Registry (GHCR)** en cada `git push` a `main` (**0 secrets, 0 Tailscale, 0 llaves SSH, 0 puertos abiertos**).
 
-1. **Valida sintaxis** (`py_compile`, `node --check`, `bash -n`).
-2. **Se conecta a `the-lab` vía Tailscale** (sin abrir el puerto SSH a internet).
-3. Ejecuta `cd ~/containers/chiyo-bot && ./scripts/update_on_server.sh` (`git pull --ff-only && docker compose up -d --build`).
-4. Verifica `https://cine.onlymikey.dev/health`.
+1. **GitHub Actions (`validate`):** verifica sintaxis de Python (`py_compile`), JS (`node --check`) y Bash (`bash -n`).
+2. **GitHub Actions (`publish`):** construye y publica usando el `GITHUB_TOKEN` integrado:
+   - `ghcr.io/onlymikey/chiyo-bot:latest` (+ tag `sha-<commit>`)
+   - `ghcr.io/onlymikey/chiyo-watchparty:latest` (+ tag `sha-<commit>`)
+3. **Watchtower en `the-lab` (`chiyo-watchtower`):** revisa GHCR cada **120 s** solo por tráfico saliente; cuando detecta una imagen nueva, recrea únicamente los contenedores con el label `com.centurylinklabs.watchtower.enable=true` (`chiyo-bot`, `osaka-bot`, `chiyo-watchparty`), conservando intactos `.env` y `data/`.
 
-> El workflow **no** usa el trigger `pull_request`, así que es seguro aunque el repositorio sea público.
+> **¿Por qué `nickfedor/watchtower:latest`?**
+> `the-lab` usa Docker Engine `29.10.2` (`MinAPI=1.40`), y el viejo `containrrr/watchtower` ya no está mantenido y falla con API `1.25`.
 
 ---
 
-## Configuración de una sola vez
+## Por qué es seguro (incluso en repo público)
 
-### 1. Tailscale (`tag:ci` + OAuth client)
-En el panel de Tailscale → **Access controls (ACLs)**:
-```jsonc
-"tagOwners": {
-  "tag:ci": ["autogroup:admin"]
-},
-"acls": [
-  // Permite que el runner de GitHub Actions solo alcance SSH en the-lab (puerto 2222)
-  { "action": "accept", "src": ["tag:ci"], "dst": ["100.73.70.88:2222"] }
-]
-```
-Después ve a **Settings → OAuth clients → Generate OAuth client**:
-- Scope: **`devices:core` (Write)** y **`auth_keys` (Write)** (solo con tag `tag:ci`).
-- Guarda el **Client ID** y **Client Secret**.
+- El workflow **no** tiene trigger `pull_request`: un PR externo nunca puede publicar imágenes.
+- Solo compila con `GITHUB_TOKEN` (scoped a este repo).
+- [`.dockerignore`](../.dockerignore) y [`watchparty/.dockerignore`](../watchparty/.dockerignore) excluyen `.env`, `data/`, `.git/`, etc. del contexto de build.
+- `WATCHTOWER_LABEL_ENABLE=true` garantiza que Watchtower **jamás** toque otros servicios de `the-lab` (Immich, Nextcloud, Jellyfin, `linger-backend`, Lavalink, etc.).
+- El contenedor no abre puertos nuevos ni usa SSH/Tailscale.
 
-### 2. Clave SSH dedicada de despliegue en `the-lab`
-En tu PC (o en el mismo servidor) genera una llave exclusiva para CI:
-```bash
-ssh-keygen -t ed25519 -C "github-actions-chiyo-deploy" -f ~/.ssh/chiyo_deploy_key -N ""
-```
-Agrega el contenido de `~/.ssh/chiyo_deploy_key.pub` a `~/.ssh/authorized_keys` dentro de `the-lab`.
+---
 
-### 3. Secrets en GitHub
-En tu repo `onlymikey/chiyo-bot` → **Settings → Secrets and variables → Actions → New repository secret**:
+## Única revisión tras el primer `git push`
 
-| Secret | Valor |
-| --- | --- |
-| `TS_OAUTH_CLIENT_ID` | Client ID del OAuth client de Tailscale |
-| `TS_OAUTH_SECRET` | Client Secret del OAuth client de Tailscale |
-| `DEPLOY_SSH_KEY` | Contenido completo de `~/.ssh/chiyo_deploy_key` (llave **privada**) |
-| `DEPLOY_HOST` *(opcional)* | `100.73.70.88` (default ya configurado) |
-| `DEPLOY_PORT` *(opcional)* | `2222` (default ya configurado) |
-| `DEPLOY_USER` *(opcional)* | `mikey` (default ya configurado) |
+La primera vez que GitHub Actions publique ambos paquetes en GHCR, comprueba que sean **Public** (si GitHub los crea como Private por defecto, `the-lab` no podrá descargarlos sin login):
 
-### 4. Activar `git` en `the-lab` (después de hacer `git push`)
-Primero haz `git add`, `git commit` y `git push origin main` desde tu PC. Luego, en `the-lab`:
-```bash
-cd ~/containers/chiyo-bot
-./scripts/init_git_on_server.sh
-```
-Esto enlaza la carpeta con `origin/main` **sin tocar `.env` ni `data/`**. A partir de ese momento, cada `git push` a `main` desplegará automáticamente.
+1. Ve a **GitHub → tu perfil → Packages**:
+   - `chiyo-bot` → **Package settings** → **Change visibility** → **Public**
+   - `chiyo-watchparty` → **Package settings** → **Change visibility** → **Public**
+
+A partir de ese momento, cada `git push` a `main` actualiza automáticamente `chiyo-bot`, `osaka-bot` y `chiyo-watchparty` en `the-lab` en ~2 minutos.

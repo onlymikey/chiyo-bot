@@ -1,0 +1,14 @@
+.env
+.env.*
+data/
+.git/
+.github/
+__pycache__/
+*.pyc
+.pytest_cache/
+ROADMAP.md
+docs/
+scripts/
+watchparty/
+lavalink/
+node_modules/
