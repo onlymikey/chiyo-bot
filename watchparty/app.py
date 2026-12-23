@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import hmac
 import logging
 import os
@@ -10,11 +12,16 @@ from typing import Any
 
 import httpx
 from fastapi import FastAPI, Header, HTTPException, Query, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from plex_client import PlexClient
+from plex_client import (
+    QUALITY_PRESETS,
+    PlexClient,
+    build_hls_relative_url,
+    normalize_quality,
+)
 from room_manager import RoomManager
 
 logging.basicConfig(
@@ -36,14 +43,29 @@ WATCHPARTY_INTERNAL_SECRET = os.getenv("WATCHPARTY_INTERNAL_SECRET", "").strip()
 
 plex = PlexClient(PLEX_URL, PLEX_TOKEN, token_file=PLEX_TOKEN_FILE)
 rooms = RoomManager()
+room_locks: dict[str, asyncio.Lock] = {}
 ws_connections: dict[str, set[WebSocket]] = {}
+
+
+def _get_room_lock(channel_id: str) -> asyncio.Lock:
+    cid = str(channel_id)
+    lock = room_locks.get(cid)
+    if lock is None:
+        lock = asyncio.Lock()
+        room_locks[cid] = lock
+    return lock
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    try:
+        await plex.ensure_server_token()
+    except Exception as exc:
+        logger.warning("Aviso resolviendo accessToken del servidor Plex al iniciar: %s", exc)
     logger.info(
-        "Watch Party iniciado | plex=%s | public_url=%s | oauth=%s",
+        "Watch Party iniciado | plex=%s (%s) | public_url=%s | oauth=%s",
         "ok" if plex.is_configured else "pendiente",
+        plex.server_name or "sin nombre",
         PLEX_PUBLIC_URL or "(sin configurar)",
         "ok" if (DISCORD_CLIENT_ID and DISCORD_CLIENT_SECRET) else "pendiente",
     )
@@ -73,11 +95,10 @@ def _room_state_payload(channel_id: str, *, include_stream_url: bool = True) -> 
     )
 
 
-async def _broadcast_room(channel_id: str) -> None:
+async def _broadcast_message(channel_id: str, payload: dict[str, Any]) -> None:
     conns = list(ws_connections.get(str(channel_id)) or ())
     if not conns:
         return
-    payload = {"type": "state", "state": _room_state_payload(channel_id)}
     stale: list[WebSocket] = []
     for ws in conns:
         try:
@@ -86,6 +107,54 @@ async def _broadcast_room(channel_id: str) -> None:
             stale.append(ws)
     for ws in stale:
         ws_connections.get(str(channel_id), set()).discard(ws)
+
+
+async def _broadcast_room(channel_id: str) -> None:
+    await _broadcast_message(channel_id, {"type": "state", "state": _room_state_payload(channel_id)})
+
+
+async def _load_item_into_room(
+    channel_id: str,
+    rating_key: str,
+    *,
+    host_user_id: str,
+    host_name: str,
+    locked: bool = True,
+    auto_play: bool = False,
+    preserve_lock_and_host: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
+    item = await plex.get_metadata(rating_key)
+    next_ep: dict[str, Any] | None = None
+    try:
+        next_ep = await plex.get_next_episode_summary(item)
+    except Exception as exc:
+        logger.warning("No se pudo resolver siguiente episodio para %s: %s", rating_key, exc)
+
+    room = rooms.get(channel_id)
+    eff_host_id = room.host_user_id if (preserve_lock_and_host and room.host_user_id) else host_user_id
+    eff_host_name = room.host_name if (preserve_lock_and_host and room.host_name) else host_name
+    eff_locked = room.locked if preserve_lock_and_host else locked
+
+    room.load_media(
+        item,
+        host_user_id=str(eff_host_id),
+        host_name=str(eff_host_name),
+        locked=eff_locked,
+        next_episode=next_ep,
+        auto_play=auto_play,
+    )
+    try:
+        burn_subs = bool(room.selected_subtitle_id and room.selected_subtitle_id > 0)
+        await plex.prepare_transcode_decision(
+            str(item["rating_key"]),
+            session_id=room.playback_session_id,
+            client_id=plex.client_id,
+            burn_subtitles=burn_subs,
+        )
+    except Exception as exc:
+        logger.warning("Aviso preparando decision HLS en Plex (%s): %s", item["rating_key"], exc)
+    await _broadcast_room(channel_id)
+    return item, next_ep
 
 
 class TokenExchangeRequest(BaseModel):
@@ -97,6 +166,18 @@ class LoadRoomRequest(BaseModel):
     host_user_id: str
     host_name: str
     locked: bool = True
+
+
+class PublicLoadRoomRequest(BaseModel):
+    rating_key: str
+    user_id: str = "anon"
+    user_name: str = "Invitado"
+    auto_play: bool = False
+
+
+class StreamRequest(BaseModel):
+    viewer_id: str = "anon"
+    quality: str = "auto"
 
 
 class LockRoomRequest(BaseModel):
@@ -129,7 +210,142 @@ async def public_config() -> dict[str, Any]:
         "plex_proxy_prefix": PLEX_PROXY_PREFIX,
         "plex_public_url": PLEX_PUBLIC_URL,
         "plex_configured": plex.is_configured,
+        "quality_presets": [
+            {"key": key, "label": info["label"]} for key, info in QUALITY_PRESETS.items()
+        ],
     }
+
+
+@app.post("/api/rooms/{channel_id}/stream")
+async def create_viewer_stream(channel_id: str, body: StreamRequest) -> dict[str, Any]:
+    room = rooms.get(channel_id)
+    quality = normalize_quality(body.quality)
+    viewer_hash = hashlib.sha1((body.viewer_id or "anon").encode("utf-8")).hexdigest()[:8]
+    session_id = f"{room.playback_session_id}-{viewer_hash}"
+    viewer_client_id = f"{plex.client_id}-{viewer_hash}"
+
+    if room.media is None or not plex.is_configured:
+        return {"stream_path": "", "quality": quality, "session_id": session_id}
+
+    burn_subs = bool(room.selected_subtitle_id and room.selected_subtitle_id > 0)
+    rating_key = str(room.media["rating_key"])
+    try:
+        await plex.prepare_transcode_decision(
+            rating_key,
+            session_id=session_id,
+            client_id=viewer_client_id,
+            burn_subtitles=burn_subs,
+            quality=quality,
+        )
+    except Exception as exc:
+        logger.warning(
+            "Aviso preparando decision HLS por espectador (%s, q=%s): %s",
+            rating_key,
+            quality,
+            exc,
+        )
+
+    stream_path = build_hls_relative_url(
+        rating_key,
+        plex_token=plex.token,
+        session_id=session_id,
+        client_id=viewer_client_id,
+        burn_subtitles=burn_subs,
+        quality=quality,
+    )
+    return {"stream_path": stream_path, "quality": quality, "session_id": session_id}
+
+
+@app.get("/api/plex/search")
+async def public_plex_search(
+    q: str = Query(..., min_length=1, max_length=120),
+    limit: int = Query(15, ge=1, le=25),
+) -> dict[str, Any]:
+    if not plex.is_configured:
+        raise HTTPException(status_code=503, detail="Plex no está configurado.")
+    try:
+        items = await plex.search(q, limit=limit, include_shows=True)
+    except Exception as exc:
+        logger.warning("Error buscando catálogo en Plex '%s': %s", q, exc)
+        raise HTTPException(status_code=502, detail=f"Error consultando Plex: {exc}") from exc
+    return {"items": items}
+
+
+@app.get("/api/plex/shows/{show_rating_key}/episodes")
+async def public_plex_show_episodes(show_rating_key: str) -> dict[str, Any]:
+    if not plex.is_configured:
+        raise HTTPException(status_code=503, detail="Plex no está configurado.")
+    if not show_rating_key.isdigit():
+        raise HTTPException(status_code=400, detail="rating_key inválido.")
+    try:
+        episodes = await plex.get_show_episodes(show_rating_key)
+    except Exception as exc:
+        logger.warning("Error leyendo episodios de la serie %s: %s", show_rating_key, exc)
+        raise HTTPException(status_code=502, detail=f"Error consultando Plex: {exc}") from exc
+    return {"episodes": episodes}
+
+
+@app.get("/api/plex/thumb")
+async def public_plex_thumb(
+    path: str = Query(..., min_length=1, max_length=400),
+    w: int = Query(320, ge=64, le=1280),
+    h: int = Query(480, ge=64, le=1280),
+) -> Response:
+    if not plex.is_configured:
+        raise HTTPException(status_code=503, detail="Plex no está configurado.")
+    cleaned = (path or "").strip()
+    if not cleaned.startswith("/library/") or ".." in cleaned or "://" in cleaned:
+        raise HTTPException(status_code=400, detail="Ruta de imagen inválida.")
+    try:
+        data, ctype = await plex.fetch_thumb(cleaned, width=w, height=h)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.warning("Error descargando miniatura Plex '%s': %s", cleaned, exc)
+        raise HTTPException(status_code=502, detail="No se pudo obtener la imagen.") from exc
+    return Response(
+        content=data,
+        media_type=ctype,
+        headers={"Cache-Control": "public, max-age=86400"},
+    )
+
+
+@app.post("/api/rooms/{channel_id}/load")
+async def public_load_room(channel_id: str, body: PublicLoadRoomRequest) -> dict[str, Any]:
+    if not plex.is_configured:
+        raise HTTPException(status_code=503, detail="Plex no está configurado.")
+    if not body.rating_key.strip().isdigit():
+        raise HTTPException(status_code=400, detail="rating_key inválido.")
+
+    room = rooms.get(channel_id)
+    if room.media is not None and not room.can_control(body.user_id):
+        raise HTTPException(status_code=403, detail="El control está bloqueado por el host actual.")
+
+    async with _get_room_lock(channel_id):
+        preserve_host = room.media is not None and not room.locked
+        eff_locked = room.locked if room.media is not None else True
+        try:
+            item, _ = await _load_item_into_room(
+                channel_id,
+                body.rating_key.strip(),
+                host_user_id=body.user_id or "anon",
+                host_name=(body.user_name or "Invitado")[:60],
+                locked=eff_locked,
+                auto_play=body.auto_play,
+                preserve_lock_and_host=preserve_host,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Error consultando Plex: {exc}") from exc
+
+    await _broadcast_message(
+        channel_id,
+        {"type": "toast", "message": f"🎬 Cargado: {item['title']}"},
+    )
+    return {"ok": True, "state": _room_state_payload(channel_id, include_stream_url=False)}
 
 
 @app.post("/api/discord/token")
@@ -181,15 +397,24 @@ async def internal_plex_pin_check(
 ) -> dict[str, Any]:
     _verify_internal(x_watchparty_secret)
     try:
-        token = await plex.check_pin_auth(pin_id)
+        account_token = await plex.check_pin_auth(pin_id)
     except Exception as exc:
         logger.warning("Error verificando PIN auth de Plex %s: %s", pin_id, exc)
         raise HTTPException(status_code=502, detail=f"Error verificando PIN en plex.tv: {exc}") from exc
-    if not token:
+    if not account_token:
         return {"authorized": False}
-    await plex.set_token(token)
-    logger.info("Token oficial de aplicación Plex guardado correctamente en %s.", PLEX_TOKEN_FILE)
-    return {"authorized": True}
+    try:
+        server_token, server_name = await plex.resolve_server_access_token(account_token)
+    except Exception as exc:
+        logger.warning("No se pudo resolver accessToken del servidor Plex: %s", exc)
+        server_token, server_name = account_token, ""
+    await plex.set_token(server_token, account_token=account_token, server_name=server_name)
+    logger.info(
+        "Token oficial de aplicación Plex guardado en %s (servidor=%s).",
+        PLEX_TOKEN_FILE,
+        server_name or "desconocido",
+    )
+    return {"authorized": True, "server_name": server_name}
 
 
 @app.get("/internal/plex/search")
@@ -236,31 +461,20 @@ async def internal_load_room(
     _verify_internal(x_watchparty_secret)
     if not plex.is_configured:
         raise HTTPException(status_code=503, detail="Plex no está configurado.")
-    try:
-        item = await plex.get_metadata(body.rating_key)
-    except LookupError as exc:
-        raise HTTPException(status_code=404, detail=str(exc)) from exc
-    except Exception as exc:
-        raise HTTPException(status_code=502, detail=f"Error consultando Plex: {exc}") from exc
-
-    room = rooms.get(channel_id)
-    room.load_media(
-        item,
-        host_user_id=body.host_user_id,
-        host_name=body.host_name,
-        locked=body.locked,
-    )
-    try:
-        burn_subs = bool(room.selected_subtitle_id and room.selected_subtitle_id > 0)
-        await plex.prepare_transcode_decision(
-            str(item["rating_key"]),
-            session_id=room.playback_session_id,
-            client_id=plex.client_id,
-            burn_subtitles=burn_subs,
-        )
-    except Exception as exc:
-        logger.warning("Aviso preparando decision HLS en Plex (%s): %s", item["rating_key"], exc)
-    await _broadcast_room(channel_id)
+    async with _get_room_lock(channel_id):
+        try:
+            await _load_item_into_room(
+                channel_id,
+                body.rating_key,
+                host_user_id=body.host_user_id,
+                host_name=body.host_name,
+                locked=body.locked,
+                auto_play=False,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=502, detail=f"Error consultando Plex: {exc}") from exc
     return {"ok": True, "state": _room_state_payload(channel_id, include_stream_url=False)}
 
 
@@ -377,6 +591,81 @@ async def websocket_room(websocket: WebSocket, channel_id: str) -> None:
                     await websocket.send_json(
                         {"type": "error", "message": f"No se pudieron cambiar las pistas: {exc}"}
                     )
+                continue
+
+            if action == "next_episode":
+                if room.media is None:
+                    await websocket.send_json({"type": "error", "message": "No hay nada cargado."})
+                    continue
+                if not room.can_control(user_id):
+                    await websocket.send_json(
+                        {"type": "error", "message": "El control está bloqueado por el host."}
+                    )
+                    continue
+                async with _get_room_lock(cid):
+                    nxt = room.next_episode
+                    if not nxt:
+                        await websocket.send_json(
+                            {"type": "error", "message": "No hay un siguiente capítulo disponible."}
+                        )
+                        continue
+                    try:
+                        item, _ = await _load_item_into_room(
+                            cid,
+                            str(nxt["rating_key"]),
+                            host_user_id=room.host_user_id or user_id,
+                            host_name=room.host_name or user_name,
+                            locked=room.locked,
+                            auto_play=True,
+                            preserve_lock_and_host=True,
+                        )
+                        await _broadcast_message(
+                            cid,
+                            {"type": "toast", "message": f"⏭️ Siguiente capítulo: {item['title']}"},
+                        )
+                    except Exception as exc:
+                        logger.warning("Error avanzando al siguiente capítulo: %s", exc)
+                        await websocket.send_json(
+                            {"type": "error", "message": f"No se pudo cargar el siguiente capítulo: {exc}"}
+                        )
+                continue
+
+            if action == "media_ended":
+                ended_key = str(msg.get("rating_key") or "").strip()
+                if not ended_key:
+                    continue
+                async with _get_room_lock(cid):
+                    if room.media is None:
+                        continue
+                    if str(room.media.get("rating_key") or "") != ended_key:
+                        # Otro espectador ya avanzó la sala.
+                        continue
+                    nxt = room.next_episode
+                    if nxt:
+                        try:
+                            item, _ = await _load_item_into_room(
+                                cid,
+                                str(nxt["rating_key"]),
+                                host_user_id=room.host_user_id or user_id,
+                                host_name=room.host_name or user_name,
+                                locked=room.locked,
+                                auto_play=True,
+                                preserve_lock_and_host=True,
+                            )
+                            await _broadcast_message(
+                                cid,
+                                {"type": "toast", "message": f"⏭️ Siguiente capítulo: {item['title']}"},
+                            )
+                        except Exception as exc:
+                            logger.warning("Error auto-avanzando al siguiente capítulo: %s", exc)
+                    elif room.playing:
+                        room.apply_action(
+                            room.host_user_id or user_id,
+                            "pause",
+                            {"position_sec": room.media.get("duration_sec") or room.effective_position()},
+                            is_admin=True,
+                        )
+                        await _broadcast_room(cid)
                 continue
 
             ok, err = room.apply_action(user_id, action, msg)

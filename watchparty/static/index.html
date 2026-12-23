@@ -4,69 +4,217 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Chiyo-Chan Watch Party — La Pingüina</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
   <script src="/static/vendor/hls.min.js"></script>
 </head>
 <body>
   <div id="app" class="shell">
-    <header class="topbar">
-      <div class="brand">
-        <span class="badge">🐧</span>
-        <div>
-          <h1 id="media-title">Esperando función en La Pingüina...</h1>
-          <p id="status-line" class="muted">Usa <code>/cine ver &lt;título&gt;</code> en Discord para cargar una peli o episodio.</p>
-        </div>
-      </div>
-      <div class="meta">
-        <span id="host-pill" class="pill">Host: —</span>
-        <span id="viewers-pill" class="pill">👀 0</span>
-        <button id="lock-btn" class="icon-btn" title="Bloquear/desbloquear control al host">🔒</button>
-      </div>
-    </header>
+    <div id="stage-backdrop" class="stage-backdrop" aria-hidden="true"></div>
 
     <main id="stage" class="stage">
       <video id="video" playsinline></video>
+
+      <div id="center-pulse" class="center-pulse" aria-hidden="true"></div>
+
+      <div id="buffering-pill" class="buffering-pill hidden" role="status" aria-live="polite">
+        <span class="spinner" aria-hidden="true"></span>
+        <span>Cargando buffer...</span>
+      </div>
+
       <div id="empty-overlay" class="empty-overlay">
         <div class="empty-card">
-          <div class="empty-emoji">🎬</div>
-          <h2>Sala lista</h2>
-          <p>En Discord ejecuta <code>/cine ver &lt;título&gt;</code> y pulsa <strong>Reproducir en mi VC</strong> para empezar.</p>
+          <div class="empty-icon-wrap" aria-hidden="true">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="2" y="4" width="20" height="16" rx="3"></rect>
+              <polygon points="10 9 16 12 10 15 10 9" fill="currentColor" stroke="none"></polygon>
+            </svg>
+          </div>
+          <h2>Sala lista en La Pingüina</h2>
+          <p>Explora el catálogo de Plex desde aquí o usa <code>/cine ver &lt;título&gt;</code> en Discord para empezar la función.</p>
+          <button id="empty-catalog-btn" class="cta-btn">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="11" cy="11" r="7"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <span>Explorar catálogo</span>
+          </button>
           <p id="conn-state" class="muted small">Conectando...</p>
         </div>
       </div>
-      <div id="toast" class="toast hidden"></div>
+
+      <div id="up-next-card" class="up-next-card hidden" aria-live="polite">
+        <img id="up-next-thumb" class="up-next-thumb" alt="" />
+        <div class="up-next-info">
+          <div id="up-next-label" class="up-next-label">Siguiente capítulo</div>
+          <div id="up-next-title" class="up-next-title">—</div>
+          <div class="up-next-actions">
+            <button id="up-next-play-btn" class="up-next-play">Reproducir ahora</button>
+            <button id="up-next-dismiss-btn" class="up-next-dismiss" title="Ocultar">Ocultar</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
     </main>
 
-    <footer class="controls">
-      <button id="play-btn" class="primary-btn" title="Play / Pausa">▶️</button>
-      <span id="time-current" class="time">00:00</span>
-      <input id="seek-bar" type="range" min="0" max="100" step="0.5" value="0" />
-      <span id="time-total" class="time">00:00</span>
-
-      <div class="track-selects">
-        <label title="Audio">
-          🔊
-          <select id="audio-select" disabled>
-            <option value="">Audio</option>
-          </select>
-        </label>
-        <label title="Subtítulos">
-          💬
-          <select id="sub-select" disabled>
-            <option value="0">Sin subs</option>
-          </select>
-        </label>
+    <header id="hud-top" class="hud-top">
+      <div class="brand">
+        <span class="brand-badge" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="16" rx="3"></rect>
+            <path d="M7 4v16M17 4v16M2 9h5M17 9h5M2 15h5M17 15h5"></path>
+          </svg>
+        </span>
+        <div class="brand-text">
+          <h1 id="media-title">Esperando función en La Pingüina...</h1>
+          <p id="status-line" class="status-line">Pulsa Catálogo o usa /cine ver &lt;título&gt; en Discord.</p>
+        </div>
       </div>
 
-      <div class="vol-group">
-        <button id="mute-btn" class="icon-btn" title="Silenciar local">🔉</button>
-        <input id="volume-bar" type="range" min="0" max="1" step="0.05" value="1" />
+      <div class="meta">
+        <button id="catalog-btn" class="hud-chip-btn" title="Buscar en catálogo Plex (C)">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="7"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <span>Catálogo</span>
+        </button>
+        <span id="host-pill" class="pill" title="Host de la sala">Host: —</span>
+        <span id="viewers-pill" class="pill pill-viewers" title="Espectadores conectados">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7z"></path>
+            <circle cx="12" cy="12" r="3"></circle>
+          </svg>
+          <span id="viewers-count">0</span>
+        </span>
+        <button id="lock-btn" class="icon-btn" title="Bloquear/desbloquear control al host" aria-label="Bloquear control"></button>
+      </div>
+    </header>
+
+    <footer id="hud-bottom" class="hud-bottom">
+      <div id="seek-wrap" class="seek-wrap">
+        <div class="seek-rail">
+          <div id="seek-buffered" class="seek-buffered"></div>
+          <div id="seek-played" class="seek-played"></div>
+        </div>
+        <div id="seek-tooltip" class="seek-tooltip hidden">00:00</div>
+        <input id="seek-bar" type="range" min="0" max="100" step="0.5" value="0" aria-label="Progreso" />
       </div>
 
-      <button id="fs-btn" class="icon-btn" title="Pantalla completa">⛶</button>
+      <div class="controls-row">
+        <div class="controls-left">
+          <button id="play-btn" class="icon-btn play-btn" title="Play / Pausa (Espacio)" aria-label="Reproducir o pausar"></button>
+
+          <button id="back10-btn" class="icon-btn skip-btn" title="Retroceder 10s (←)" aria-label="Retroceder 10 segundos">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M11 17l-5-5 5-5"></path>
+              <path d="M18 17l-5-5 5-5"></path>
+            </svg>
+          </button>
+
+          <button id="fwd10-btn" class="icon-btn skip-btn" title="Adelantar 10s (→)" aria-label="Adelantar 10 segundos">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M13 17l5-5-5-5"></path>
+              <path d="M6 17l5-5-5-5"></path>
+            </svg>
+          </button>
+
+          <button id="next-ep-btn" class="icon-btn hidden" title="Siguiente capítulo" aria-label="Siguiente capítulo">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polygon points="5 4 15 12 5 20 5 4" fill="currentColor" stroke="none"></polygon>
+              <line x1="19" y1="5" x2="19" y2="19"></line>
+            </svg>
+          </button>
+
+          <div class="vol-group">
+            <button id="mute-btn" class="icon-btn" title="Silenciar local (M)" aria-label="Silenciar"></button>
+            <input id="volume-bar" type="range" min="0" max="1" step="0.05" value="1" aria-label="Volumen local" />
+          </div>
+
+          <div id="time-display" class="time-display">
+            <span id="time-current">00:00</span>
+            <span class="time-sep">/</span>
+            <span id="time-total">00:00</span>
+          </div>
+        </div>
+
+        <div class="controls-right">
+          <div class="settings-anchor">
+            <button id="settings-btn" class="icon-btn settings-btn" title="Calidad, audio y subtítulos" aria-expanded="false" aria-haspopup="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <circle cx="12" cy="12" r="3"></circle>
+                <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+              </svg>
+              <span id="quality-badge" class="quality-badge">AUTO</span>
+            </button>
+
+            <div id="settings-popover" class="settings-popover hidden" role="menu">
+              <div class="popover-section">
+                <div class="popover-heading">Calidad <span class="popover-tag">solo tú</span></div>
+                <div id="quality-list" class="popover-list"></div>
+              </div>
+              <div class="popover-divider"></div>
+              <div class="popover-section">
+                <div class="popover-heading">Audio <span id="audio-lock-tag" class="popover-tag">sala</span></div>
+                <div id="audio-list" class="popover-list"></div>
+              </div>
+              <div class="popover-divider"></div>
+              <div class="popover-section">
+                <div class="popover-heading">Subtítulos <span id="sub-lock-tag" class="popover-tag">sala</span></div>
+                <div id="sub-list" class="popover-list"></div>
+              </div>
+            </div>
+          </div>
+
+          <button id="fs-btn" class="icon-btn" title="Modo cine / Pantalla completa (F)" aria-label="Pantalla completa"></button>
+        </div>
+      </div>
     </footer>
   </div>
 
-  <script type="module" src="/static/app.js"></script>
+  <div id="catalog-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="catalog-title">
+    <div id="catalog-backdrop" class="modal-backdrop"></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <div class="modal-title-group">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="2" y="4" width="20" height="16" rx="3"></rect>
+            <path d="M7 4v16M17 4v16M2 9h5M17 9h5M2 15h5M17 15h5"></path>
+          </svg>
+          <h2 id="catalog-title">Catálogo Plex</h2>
+        </div>
+        <button id="catalog-close-btn" class="icon-btn" title="Cerrar (Esc)" aria-label="Cerrar catálogo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <line x1="18" y1="6" x2="6" y2="18"></line>
+            <line x1="6" y1="6" x2="18" y2="18"></line>
+          </svg>
+        </button>
+      </div>
+
+      <div id="catalog-search-view" class="modal-view">
+        <div class="search-row">
+          <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <circle cx="11" cy="11" r="7"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input id="catalog-search" type="search" placeholder="Busca películas, series o episodios..." autocomplete="off" />
+        </div>
+        <p id="catalog-status" class="muted small modal-status">Escribe al menos 2 letras para buscar en Plex.</p>
+        <div id="catalog-results" class="poster-grid"></div>
+      </div>
+
+      <div id="episodes-view" class="modal-view hidden">
+        <div class="episodes-header">
+          <button id="episodes-back-btn" class="hud-chip-btn">← Volver</button>
+          <h3 id="episodes-show-title">Serie</h3>
+        </div>
+        <div id="season-tabs" class="season-tabs"></div>
+        <p id="episodes-status" class="muted small modal-status"></p>
+        <div id="episodes-list" class="episode-list"></div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/static/app.js?v=3"></script>
 </body>
 </html>

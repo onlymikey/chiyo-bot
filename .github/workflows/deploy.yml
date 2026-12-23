@@ -1,0 +1,70 @@
+name: Deploy to the-lab
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+concurrency:
+  group: deploy-the-lab
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validar sintaxis
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Validar Python, JS y scripts Bash
+        run: |
+          python3 -m py_compile main.py config.py cogs/*.py utils/*.py watchparty/*.py
+          node --check watchparty/static/app.js
+          bash -n scripts/*.sh
+
+  deploy:
+    name: Desplegar en the-lab (Tailscale + SSH)
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - name: Conectar a Tailscale
+        uses: tailscale/github-action@v3
+        with:
+          oauth-client-id: ${{ secrets.TS_OAUTH_CLIENT_ID }}
+          oauth-secret: ${{ secrets.TS_OAUTH_SECRET }}
+          tags: tag:ci
+
+      - name: Configurar clave SSH de despliegue
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.DEPLOY_SSH_KEY }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_SSH_KEY" > ~/.ssh/id_deploy
+          chmod 600 ~/.ssh/id_deploy
+
+      - name: Actualizar repositorio y reconstruir contenedores
+        env:
+          DEPLOY_HOST: ${{ secrets.DEPLOY_HOST || '100.73.70.88' }}
+          DEPLOY_PORT: ${{ secrets.DEPLOY_PORT || '2222' }}
+          DEPLOY_USER: ${{ secrets.DEPLOY_USER || 'mikey' }}
+        run: |
+          ssh -i ~/.ssh/id_deploy -p "$DEPLOY_PORT" \
+            -o StrictHostKeyChecking=accept-new \
+            "$DEPLOY_USER@$DEPLOY_HOST" \
+            "cd ~/containers/chiyo-bot && ./scripts/update_on_server.sh"
+
+      - name: Verificar salud de Watch Party
+        run: curl -fsS --retry 5 --retry-delay 3 https://cine.onlymikey.dev/health

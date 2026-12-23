@@ -21,6 +21,7 @@ class WatchPartyRoom:
     playback_session_id: str = field(default_factory=lambda: uuid.uuid4().hex[:16])
     selected_audio_id: int | None = None
     selected_subtitle_id: int | None = None
+    next_episode: dict[str, Any] | None = None
     viewers: dict[str, dict[str, str]] = field(default_factory=dict)
 
     def effective_position(self, now_ts: float | None = None) -> float:
@@ -59,14 +60,17 @@ class WatchPartyRoom:
         host_user_id: str,
         host_name: str,
         locked: bool = True,
+        next_episode: dict[str, Any] | None = None,
+        auto_play: bool = False,
     ) -> None:
         self.media = media
-        self.playing = False
+        self.playing = bool(auto_play)
         self.position_sec = 0.0
         self.updated_at = time.time()
         self.host_user_id = str(host_user_id)
         self.host_name = str(host_name)
         self.locked = locked
+        self.next_episode = next_episode
         self.playback_session_id = uuid.uuid4().hex[:16]
 
         audio_sel = next((s["id"] for s in media.get("audio_streams") or [] if s.get("selected")), None)
@@ -174,6 +178,7 @@ class WatchPartyRoom:
             "playback_session_id": self.playback_session_id,
             "selected_audio_id": self.selected_audio_id,
             "selected_subtitle_id": self.selected_subtitle_id,
+            "next_episode": self.next_episode,
             "stream_path": stream_path,
             "plex_proxy_prefix": plex_proxy_prefix,
             "plex_public_url": plex_public_url,

@@ -59,6 +59,7 @@ class Settings:
     lichess_api_token: str
     watchparty_internal_url: str
     watchparty_internal_secret: str
+    discord_client_id: str
     llm_base_url: str
     llm_api_key: str
     llm_model: str
@@ -131,6 +132,7 @@ class Settings:
                 "http://watchparty:8080",
             ).strip(),
             watchparty_internal_secret=os.getenv("WATCHPARTY_INTERNAL_SECRET", "").strip(),
+            discord_client_id=os.getenv("DISCORD_CLIENT_ID", "").strip(),
             llm_base_url=os.getenv(
                 "LLM_BASE_URL",
                 "https://generativelanguage.googleapis.com/v1beta/openai/",

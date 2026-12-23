@@ -147,19 +147,53 @@ class CinePreviewView(discord.ui.View):
         self.finished = True
         self.stop()
         self._disable_all()
+
+        launch_view: discord.ui.View = self
+        invite_hint = (
+            "Para verla juntos, entren al canal de voz, pulsen el botón **🚀 Actividades** "
+            "y abran **Chiyo-Chan Watch Party**."
+        )
+        if settings.discord_client_id.isdigit():
+            try:
+                invite = await vc.create_invite(
+                    target_type=discord.InviteTarget.embedded_application,
+                    target_application_id=int(settings.discord_client_id),
+                    max_age=3600,
+                    reason="Invitación directa a Watch Party",
+                )
+                if invite and invite.url:
+                    launch_view = discord.ui.View(timeout=None)
+                    launch_view.add_item(
+                        discord.ui.Button(
+                            label="Abrir Watch Party",
+                            emoji="🚀",
+                            url=invite.url,
+                        )
+                    )
+                    invite_hint = (
+                        "Pulsa **🚀 Abrir Watch Party** abajo para entrar directo en tu VC "
+                        "(Discord no permite que los bots abran Activities automáticamente)."
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "No se pudo crear invitación de Activity en %s (%s): %s",
+                    vc.name,
+                    vc.id,
+                    exc,
+                )
+
         embed = discord.Embed(
             title=f"🎬 Función cargada en {vc.name}",
             description=(
                 f"**{self.item['title']}**\n"
                 f"Host inicial: {interaction.user.mention} (control bloqueado 🔒)\n\n"
-                "Para verla juntos, entren al canal de voz, pulsen el botón **🚀 Actividades** "
-                "y abran **Chiyo-Chan Watch Party**.\n"
+                f"{invite_hint}\n"
                 "*(Esto NO ocupa a Chiyo-Chan ni a Osaka en voz; música y TTS siguen libres.)*"
             ),
             color=OK_COLOR,
         )
-        embed.set_footer(text=f"Usa /cine unlock o /cine estado • {settings.timezone_name}")
-        await interaction.edit_original_response(embed=embed, view=self)
+        embed.set_footer(text=f"Usa /cine unlock, /cine estado o 🔍 Catálogo dentro • {settings.timezone_name}")
+        await interaction.edit_original_response(embed=embed, view=launch_view)
 
     @discord.ui.button(label="Cancelar", emoji="❌", style=discord.ButtonStyle.secondary)
     async def cancel_btn(
