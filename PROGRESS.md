@@ -64,10 +64,18 @@ Módulos pendientes en orden:
 1. *(Opcional)* Integrar Navidrome (Subsonic API) como fuente adicional en `cogs/music_roast.py`.
 2. *(Opcional)* Habilitar `spotify: true` en `lavalink/application.yml` cuando se agreguen `SPOTIFY_CLIENT_ID` / `SPOTIFY_CLIENT_SECRET`.
 
-## Fase 2 — Ideas / Extras acordados
-- **Duelos externos permitidos (cero puertos públicos, cero riesgo de baneo):**
-  - **Lichess API** (`/duelo ajedrez`): links privados `urlWhite`/`urlBlack` y detección automática del ganador por stream HTTPS.
-  - **Pokémon Showdown** (WebSocket / *Random Battles* 1v1): detección automática del ganador (`|win|<user>`).
-  - **TETR.IO `.ttrm`** (replay JSON subido a Discord): validación de ganador + stats avanzadas (APM, PPS, VS score) y opcional reto 40L/Blitz con `ch.tetr.io/api`.
-- **Leaderboard local persistente en SQLite:** ranking de victorias/derrotas/empates por usuario en todos los juegos (nativos y externos), incluyendo métricas complejas (como APM/PPS/VS de TETR.IO) consultables desde Discord.
-- Módulos IA del roadmap: *The Archivist*, Periódico del servidor y Tribunal comunitario.
+## Fase 2 — Progreso
+- [x] **Leaderboard local + Duelos externos permitidos** (`Chiyo-Chan` / `BOT_ROLE=primary`)
+  - `config.py` / `.env.example`: variable opcional `LICHESS_API_TOKEN` para salas automáticas de Lichess.
+  - `utils/db.py`: tablas `game_matches` (con índice único parcial para deduplicar `external_match_id`), `game_player_stats` (con `metrics_json` para APM/PPS/VS, jugadas y turnos) y `game_external_links` en SQLite WAL.
+  - `utils/external_games.py`: parsers y clientes asíncronos para **Lichess** (`/api/challenge/open` + `/game/export`), **Pokémon Showdown** (`replay.pokemonshowdown.com/*.json`) y **TETR.IO `.ttrm`** (soporta esquemas v2 `leaderboard`, v1 `endcontext` y `game.rounds`).
+  - `cogs/games.py`: todos los duelos nativos (`ppt`, `gato`, `conecta4`) ahora guardan resultados en SQLite; nuevos comandos `/duelo ajedrez`, `/duelo pokemon` y `/duelo tetrio`.
+  - `cogs/leaderboard.py`: `/ranking top [juego]`, `/ranking perfil [usuario]`, `/ranking versus @rival [juego]` y `/ranking vincular <plataforma> <usuario>` con `HELP_METADATA` (`key="ranking"`).
+- [ ] Módulos IA del roadmap: *The Archivist*, Periódico del servidor y Tribunal comunitario.
+
+## Módulo X: Cine / Watch Party (Discord Activity + Plex)
+- [x] Servicio separado `watchparty/` (FastAPI + WebSocket + frontend con `@discord/embedded-app-sdk` y `hls.js` empaquetados localmente, bound solo a `127.0.0.1:8088` para `cloudflared` del host).
+- [x] Flujo oficial **Plex App PIN/OAuth** (`/cine auth-plex`) con `data/plex_auth.json` persistente y llamada previa a `/video/:/transcode/universal/decision` para HLS remoto estable.
+- [x] Cog `cogs/cine.py` (`/cine ver <titulo>` con autocomplete en vivo desde Plex, `/cine auth-plex`, `/cine lock`, `/cine unlock`, `/cine transferir`, `/cine estado`), sin ocupar voz ni bloquear música/TTS.
+- [x] `docker-compose.yml`: servicios `watchparty` y `cloudflared` (perfil opcional `tunnel`).
+- [x] Guía de despliegue: `docs/WATCHPARTY_SETUP.md` y `docs/Caddyfile.plex.example` (pendiente que el usuario configure DNS, Caddy en el Plex de su amigo y URL Mappings en el Developer Portal).

@@ -11,6 +11,14 @@ from discord import app_commands
 from discord.ext import commands
 
 from config import settings
+from utils.external_games import (
+    ExternalGameError,
+    LichessClient,
+    ShowdownClient,
+    build_tetrio_metrics_delta,
+    extract_lichess_game_id,
+    parse_ttrm_replay,
+)
 from utils.games_logic import (
     RPS_EMOJIS,
     RPS_LABELS,
@@ -36,12 +44,20 @@ GAME_NAMES: dict[str, str] = {
     "ppt": "Piedra, Papel o Tijera",
     "gato": "Gato (Tic-Tac-Toe)",
     "conecta4": "Conecta 4",
+    "ajedrez": "Ajedrez (Lichess)",
+    "pokemon": "Pokémon Showdown",
+    "tetrio": "TETR.IO",
 }
 GAME_EMOJIS: dict[str, str] = {
     "ppt": "✊",
     "gato": "⭕",
     "conecta4": "🔴",
+    "ajedrez": "♟️",
+    "pokemon": "⚡",
+    "tetrio": "🧱",
 }
+LICHESS_POLL_INTERVAL_SECONDS = 20
+LICHESS_POLL_MAX_SECONDS = 1800  # 30 minutos
 NUM_EMOJIS: tuple[str, ...] = ("1️⃣", "2️⃣", "3️⃣", "4️⃣", "5️⃣", "6️⃣", "7️⃣")
 
 
@@ -552,14 +568,26 @@ class RPSView(discord.ui.View):
             title = "🤝 ¡Empate!"
             color = DRAW_COLOR
             desc = "Nadie ganó esta ronda."
+            winner: discord.Member | None = None
         elif result == 1:
             title = f"🏆 ¡Gana {self.p1.display_name}!"
             color = WIN_COLOR
             desc = f"{self.p1.mention} derrotó a {self.p2.mention}."
+            winner = self.p1
         else:
             title = f"🏆 ¡Gana {self.p2.display_name}!"
             color = WIN_COLOR
             desc = f"{self.p2.mention} derrotó a {self.p1.mention}."
+            winner = self.p2
+
+        await self.cog.record_match_result(
+            "ppt",
+            self.p1,
+            self.p2,
+            winner=winner,
+            is_draw=(result == 0),
+            summary=f"{RPS_LABELS[c1]} vs {RPS_LABELS[c2]}",
+        )
 
         embed = discord.Embed(title=title, description=desc, color=color)
         embed.add_field(
@@ -702,6 +730,13 @@ class _TimedDuelView(discord.ui.View):
         loser = self.current_player
         winner = self.waiting_player
         self.finish()
+        await self.cog.record_match_result(
+            self.game_key,
+            self.p1,
+            self.p2,
+            winner=winner,
+            summary="Victoria por tiempo agotado",
+        )
         rematch = RematchView(self.cog, self.game_key, self.p1, self.p2)
         if self.message is not None:
             try:
@@ -726,6 +761,13 @@ class _TimedDuelView(discord.ui.View):
         loser = self.p1 if interaction.user.id == self.p1.id else self.p2
         winner = self.p2 if loser.id == self.p1.id else self.p1
         self.finish()
+        await self.cog.record_match_result(
+            self.game_key,
+            self.p1,
+            self.p2,
+            winner=winner,
+            summary="Victoria por rendición",
+        )
         embed = discord.Embed(
             title=f"🏳️ ¡Gana {winner.display_name}!",
             description=f"{loser.mention} se rindió en **{GAME_NAMES[self.game_key]}**.",
@@ -831,6 +873,13 @@ class TicTacToeView(_TimedDuelView):
             winner = self.p1 if winner_mark == 1 else self.p2
             self.finish()
             self._sync_board_buttons(win_line)
+            await self.cog.record_match_result(
+                "gato",
+                self.p1,
+                self.p2,
+                winner=winner,
+                summary="3 en línea",
+            )
             embed = self.build_embed(
                 title=f"🏆 ¡Gana {winner.display_name}!",
                 description=f"{winner.mention} conectó 3 en línea.",
@@ -849,6 +898,14 @@ class TicTacToeView(_TimedDuelView):
         if self.board.is_full():
             self.finish()
             self._sync_board_buttons()
+            await self.cog.record_match_result(
+                "gato",
+                self.p1,
+                self.p2,
+                winner=None,
+                is_draw=True,
+                summary="Empate (tablero lleno)",
+            )
             embed = self.build_embed(
                 title="🤝 ¡Empate!",
                 description="El tablero se llenó sin ganador.",
@@ -969,6 +1026,13 @@ class Connect4View(_TimedDuelView):
         if winner_disc != 0:
             winner = self.p1 if winner_disc == 1 else self.p2
             self.finish()
+            await self.cog.record_match_result(
+                "conecta4",
+                self.p1,
+                self.p2,
+                winner=winner,
+                summary="4 en línea",
+            )
             win_cells = set(coords or [])
             embed = self.build_embed(
                 title=f"🏆 ¡Gana {winner.display_name}!",
@@ -983,6 +1047,14 @@ class Connect4View(_TimedDuelView):
 
         if self.board.is_full():
             self.finish()
+            await self.cog.record_match_result(
+                "conecta4",
+                self.p1,
+                self.p2,
+                winner=None,
+                is_draw=True,
+                summary="Empate (tablero lleno)",
+            )
             embed = self.build_embed(
                 title="🤝 ¡Empate!",
                 status_text="Todas las columnas se llenaron sin ganador.",
@@ -1000,18 +1072,499 @@ class Connect4View(_TimedDuelView):
 
 
 # ======================================================================
-# Cog principal del Módulo 5
+# Duelos externos: Lichess, Pokémon Showdown y TETR.IO (.ttrm)
+# ======================================================================
+
+
+class LichessLinkModal(discord.ui.Modal, title="Verificar partida de Lichess"):
+    game_input = discord.ui.TextInput(
+        label="Link o ID de partida de Lichess",
+        placeholder="https://lichess.org/ovdODEHx",
+        required=True,
+        max_length=150,
+    )
+
+    def __init__(self, duel_view: LichessDuelView) -> None:
+        super().__init__()
+        self.duel_view = duel_view
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        gid = extract_lichess_game_id(self.game_input.value)
+        if not gid:
+            await interaction.response.send_message(
+                "⚠️ Link o ID de Lichess inválido.",
+                ephemeral=True,
+            )
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, msg = await self.duel_view.check_game(gid, manual=True)
+        await interaction.followup.send(f"{'✅' if ok else 'ℹ️'} {msg}", ephemeral=True)
+
+
+class LichessDuelView(discord.ui.View):
+    def __init__(
+        self,
+        cog: GamesCog,
+        white_player: discord.Member,
+        black_player: discord.Member,
+        *,
+        game_id: str | None = None,
+        url_white: str | None = None,
+        url_black: str | None = None,
+        clock_label: str = "5+0",
+    ) -> None:
+        super().__init__(timeout=LICHESS_POLL_MAX_SECONDS + 60)
+        self.cog = cog
+        self.white = white_player
+        self.black = black_player
+        self.game_id = game_id
+        self.clock_label = clock_label
+        self.finished: bool = False
+        self.message: discord.Message | None = None
+        self._poll_task: asyncio.Task[None] | None = None
+
+        if url_white:
+            self.add_item(discord.ui.Button(label="Jugar Blancas", emoji="⚪", url=url_white, row=0))
+        if url_black:
+            self.add_item(discord.ui.Button(label="Jugar Negras", emoji="⚫", url=url_black, row=0))
+
+        verify_btn = discord.ui.Button(
+            label="Verificar resultado",
+            emoji="✅",
+            style=discord.ButtonStyle.success,
+            row=1,
+        )
+        verify_btn.callback = self._on_verify  # type: ignore[method-assign]
+        self.add_item(verify_btn)
+
+        other_btn = discord.ui.Button(
+            label="Verificar otro link",
+            emoji="🔗",
+            style=discord.ButtonStyle.secondary,
+            row=1,
+        )
+        other_btn.callback = self._on_other_link  # type: ignore[method-assign]
+        self.add_item(other_btn)
+
+        if game_id:
+            self._poll_task = asyncio.create_task(self._auto_poll())
+            cog.register_external_poll(self._poll_task)
+
+    def _cancel_poll(self) -> None:
+        current = asyncio.current_task()
+        if self._poll_task is not None and not self._poll_task.done() and self._poll_task is not current:
+            self._poll_task.cancel()
+        if self._poll_task is not None:
+            self.cog.unregister_external_poll(self._poll_task)
+        self._poll_task = None
+
+    async def _auto_poll(self) -> None:
+        elapsed = 0
+        try:
+            while not self.finished and elapsed < LICHESS_POLL_MAX_SECONDS and self.game_id:
+                await asyncio.sleep(LICHESS_POLL_INTERVAL_SECONDS)
+                elapsed += LICHESS_POLL_INTERVAL_SECONDS
+                if self.finished:
+                    return
+                try:
+                    await self.check_game(self.game_id, manual=False)
+                except Exception as exc:
+                    logger.debug("Poll Lichess %s: %s", self.game_id, exc)
+        except asyncio.CancelledError:
+            return
+
+    async def check_game(self, game_id: str, *, manual: bool) -> tuple[bool, str]:
+        if self.finished:
+            return True, "Esta partida ya fue registrada."
+        try:
+            data = await self.cog.lichess.fetch_game(game_id)
+        except ExternalGameError as exc:
+            return False, str(exc)
+
+        if not data["finished"]:
+            return False, f"La partida aún sigue en curso (estado: `{data['status']}`)."
+
+        if data["aborted"]:
+            self.finished = True
+            self._cancel_poll()
+            _disable_all(self)
+            embed = discord.Embed(
+                title="♟️ Partida de Lichess abortada",
+                description="La partida se canceló sin resultado; no se registró en el ranking.",
+                color=CANCEL_COLOR,
+            )
+            embed.set_footer(text=_footer_time("Ajedrez (Lichess)"))
+            if self.message is not None:
+                try:
+                    await self.message.edit(embed=embed, view=self)
+                except discord.HTTPException:
+                    pass
+            return True, "La partida fue abortada (no suma al ranking)."
+
+        winner: discord.Member | None = None
+        if data["winner"] == "white":
+            winner = self.white
+        elif data["winner"] == "black":
+            winner = self.black
+        is_draw = data["is_draw"] or winner is None
+
+        moves_count = int(data["moves_count"])
+        status = str(data["status"])
+        base_metrics: dict[str, Any] = {
+            "matches_with_moves": 1 if moves_count > 0 else 0,
+            "sum_moves": moves_count,
+        }
+        if status == "mate":
+            base_metrics["count_mate"] = 1
+        elif status == "resign":
+            base_metrics["count_resign"] = 1
+        elif status in ("timeout", "outoftime"):
+            base_metrics["count_timeout"] = 1
+
+        summary_parts = [f"Estado: {status}"]
+        if moves_count:
+            summary_parts.append(f"{moves_count} jugadas")
+        if data["opening"]:
+            summary_parts.append(data["opening"][:60])
+
+        recorded = await self.cog.record_match_result(
+            "ajedrez",
+            self.white,
+            self.black,
+            winner=winner,
+            is_draw=is_draw,
+            external_match_id=data["id"],
+            summary=" • ".join(summary_parts),
+            p1_metrics=base_metrics if winner == self.white else {"matches_with_moves": base_metrics["matches_with_moves"], "sum_moves": moves_count},
+            p2_metrics=base_metrics if winner == self.black else {"matches_with_moves": base_metrics["matches_with_moves"], "sum_moves": moves_count},
+        )
+        if not recorded and manual:
+            return False, "Esta partida de Lichess ya estaba registrada previamente."
+
+        self.finished = True
+        self._cancel_poll()
+        self.stop()
+        _disable_all(self)
+
+        if is_draw:
+            title = "🤝 ¡Empate en Ajedrez (Lichess)!"
+            desc = f"{self.white.mention} y {self.black.mention} empataron ({status})."
+            color = DRAW_COLOR
+        else:
+            assert winner is not None
+            title = f"🏆 ¡Gana {winner.display_name} en Ajedrez!"
+            desc = f"{winner.mention} se llevó la victoria ({status})."
+            color = WIN_COLOR
+
+        embed = discord.Embed(
+            title=title,
+            description=f"{desc}\n[Ver partida en Lichess]({data['url']})",
+            color=color,
+        )
+        embed.add_field(name="⚪ Blancas", value=self.white.mention, inline=True)
+        embed.add_field(name="⚫ Negras", value=self.black.mention, inline=True)
+        embed.add_field(name="📊 Detalles", value=" • ".join(summary_parts), inline=False)
+        embed.set_footer(text=_footer_time("Guardado en /ranking"))
+        if self.message is not None:
+            try:
+                await self.message.edit(embed=embed, view=self)
+            except discord.HTTPException:
+                pass
+        return True, "Resultado verificado y guardado en el ranking."
+
+    async def _on_verify(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id not in (self.white.id, self.black.id):
+            await interaction.response.send_message("⚠️ Solo los jugadores pueden verificar.", ephemeral=True)
+            return
+        if not self.game_id:
+            await interaction.response.send_modal(LichessLinkModal(self))
+            return
+        await interaction.response.defer(ephemeral=True)
+        ok, msg = await self.check_game(self.game_id, manual=True)
+        await interaction.followup.send(f"{'✅' if ok else 'ℹ️'} {msg}", ephemeral=True)
+
+    async def _on_other_link(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id not in (self.white.id, self.black.id):
+            await interaction.response.send_message("⚠️ Solo los jugadores pueden verificar.", ephemeral=True)
+            return
+        await interaction.response.send_modal(LichessLinkModal(self))
+
+    async def on_timeout(self) -> None:
+        self._cancel_poll()
+        if self.finished:
+            return
+        _disable_all(self)
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+
+class ShowdownReplayModal(discord.ui.Modal, title="Verificar replay de Pokémon Showdown"):
+    replay_url = discord.ui.TextInput(
+        label="Link del replay público",
+        placeholder="https://replay.pokemonshowdown.com/gen9randombattle-123456",
+        required=True,
+        max_length=200,
+    )
+    p1_name_input = discord.ui.TextInput(
+        label="Usuario Showdown del retador",
+        placeholder="Exacto como sale en el replay",
+        required=True,
+        max_length=60,
+    )
+    p2_name_input = discord.ui.TextInput(
+        label="Usuario Showdown del rival",
+        placeholder="Exacto como sale en el replay",
+        required=True,
+        max_length=60,
+    )
+
+    def __init__(
+        self,
+        duel_view: ShowdownDuelView,
+        p1_default: str = "",
+        p2_default: str = "",
+    ) -> None:
+        super().__init__()
+        self.duel_view = duel_view
+        if p1_default:
+            self.p1_name_input.default = p1_default
+        if p2_default:
+            self.p2_name_input.default = p2_default
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        if self.duel_view.finished:
+            await interaction.response.send_message("ℹ️ Este duelo ya fue registrado.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        try:
+            replay = await self.duel_view.cog.showdown.fetch_replay(self.replay_url.value)
+        except ExternalGameError as exc:
+            await interaction.followup.send(f"⚠️ {exc}", ephemeral=True)
+            return
+
+        p1_sd = self.p1_name_input.value.strip().lower()
+        p2_sd = self.p2_name_input.value.strip().lower()
+        if p1_sd == p2_sd:
+            await interaction.followup.send("⚠️ Los dos usuarios de Showdown no pueden ser iguales.", ephemeral=True)
+            return
+
+        replay_players_lower = {p.lower() for p in replay["players"]}
+        if p1_sd not in replay_players_lower or p2_sd not in replay_players_lower:
+            found = ", ".join(replay["players"]) or "desconocidos"
+            await interaction.followup.send(
+                f"⚠️ Los usuarios indicados no coinciden con los del replay (`{found}`).",
+                ephemeral=True,
+            )
+            return
+
+        winner_member: discord.Member | None = None
+        is_draw = bool(replay["is_tie"])
+        if replay["winner"]:
+            wl = replay["winner"].lower()
+            if wl == p1_sd:
+                winner_member = self.duel_view.p1
+            elif wl == p2_sd:
+                winner_member = self.duel_view.p2
+        elif not is_draw:
+            await interaction.followup.send("⚠️ El replay no muestra un ganador ni un empate.", ephemeral=True)
+            return
+
+        turns = int(replay["turns"])
+        metrics = {"matches_with_turns": 1 if turns > 0 else 0, "sum_turns": turns}
+        summary = f"{replay['format']} • {turns} turno(s)" if turns else str(replay["format"])
+
+        recorded = await self.duel_view.cog.record_match_result(
+            "pokemon",
+            self.duel_view.p1,
+            self.duel_view.p2,
+            winner=winner_member,
+            is_draw=is_draw,
+            external_match_id=replay["replay_id"],
+            summary=summary,
+            p1_metrics=metrics,
+            p2_metrics=metrics,
+        )
+        if not recorded:
+            await interaction.followup.send("⚠️ Este replay ya estaba registrado en el ranking.", ephemeral=True)
+            return
+
+        self.duel_view.finished = True
+        self.duel_view.stop()
+        _disable_all(self.duel_view)
+
+        if is_draw:
+            title = "🤝 ¡Empate en Pokémon Showdown!"
+            desc = f"{self.duel_view.p1.mention} y {self.duel_view.p2.mention} empataron."
+            color = DRAW_COLOR
+        else:
+            assert winner_member is not None
+            title = f"🏆 ¡Gana {winner_member.display_name} en Pokémon Showdown!"
+            desc = f"{winner_member.mention} ganó la batalla (`{replay['winner']}`)."
+            color = WIN_COLOR
+
+        embed = discord.Embed(
+            title=title,
+            description=f"{desc}\n[Ver replay en Showdown]({replay['url']})",
+            color=color,
+        )
+        embed.add_field(name=self.duel_view.p1.display_name, value=f"`{self.p1_name_input.value.strip()}`", inline=True)
+        embed.add_field(name=self.duel_view.p2.display_name, value=f"`{self.p2_name_input.value.strip()}`", inline=True)
+        embed.add_field(name="📊 Detalles", value=summary, inline=False)
+        embed.set_footer(text=_footer_time("Guardado en /ranking"))
+
+        if self.duel_view.message is not None:
+            try:
+                await self.duel_view.message.edit(embed=embed, view=self.duel_view)
+            except discord.HTTPException:
+                pass
+        await interaction.followup.send("✅ Replay verificado y guardado en el ranking.", ephemeral=True)
+
+
+class ShowdownDuelView(discord.ui.View):
+    def __init__(
+        self,
+        cog: GamesCog,
+        p1: discord.Member,
+        p2: discord.Member,
+        format_label: str,
+        p1_default: str = "",
+        p2_default: str = "",
+    ) -> None:
+        super().__init__(timeout=1800)
+        self.cog = cog
+        self.p1 = p1
+        self.p2 = p2
+        self.format_label = format_label
+        self.p1_default = p1_default
+        self.p2_default = p2_default
+        self.finished: bool = False
+        self.message: discord.Message | None = None
+
+        self.add_item(
+            discord.ui.Button(
+                label="Abrir Pokémon Showdown",
+                emoji="🌐",
+                url="https://play.pokemonshowdown.com/",
+                row=0,
+            )
+        )
+        verify_btn = discord.ui.Button(
+            label="Subir replay y verificar",
+            emoji="📩",
+            style=discord.ButtonStyle.success,
+            row=0,
+        )
+        verify_btn.callback = self._on_submit_replay  # type: ignore[method-assign]
+        self.add_item(verify_btn)
+
+    async def _on_submit_replay(self, interaction: discord.Interaction) -> None:
+        if interaction.user.id not in (self.p1.id, self.p2.id):
+            await interaction.response.send_message("⚠️ Solo los jugadores del duelo pueden subir el replay.", ephemeral=True)
+            return
+        if self.finished:
+            await interaction.response.send_message("ℹ️ Este duelo ya terminó.", ephemeral=True)
+            return
+        await interaction.response.send_modal(
+            ShowdownReplayModal(self, self.p1_default, self.p2_default)
+        )
+
+    async def on_timeout(self) -> None:
+        if self.finished:
+            return
+        _disable_all(self)
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+
+class TetrioConfirmView(discord.ui.View):
+    """Confirma qué usuario de TETR.IO corresponde a cada miembro de Discord cuando no están vinculados."""
+
+    def __init__(
+        self,
+        cog: GamesCog,
+        p1: discord.Member,
+        p2: discord.Member,
+        parsed: dict[str, Any],
+    ) -> None:
+        super().__init__(timeout=180)
+        self.cog = cog
+        self.p1 = p1
+        self.p2 = p2
+        self.parsed = parsed
+        self.finished: bool = False
+        self.message: discord.Message | None = None
+
+        ta = parsed["players"][0]["username"]
+        tb = parsed["players"][1]["username"]
+        btn_a = discord.ui.Button(
+            label=f"{p1.display_name[:25]} = {ta[:25]}",
+            style=discord.ButtonStyle.primary,
+            row=0,
+        )
+        btn_a.callback = self._assign_normal  # type: ignore[method-assign]
+        self.add_item(btn_a)
+
+        btn_b = discord.ui.Button(
+            label=f"{p1.display_name[:25]} = {tb[:25]}",
+            style=discord.ButtonStyle.secondary,
+            row=0,
+        )
+        btn_b.callback = self._assign_swapped  # type: ignore[method-assign]
+        self.add_item(btn_b)
+
+    async def _finalize(self, interaction: discord.Interaction, swapped: bool) -> None:
+        if self.finished:
+            await interaction.response.send_message("ℹ️ Este replay ya fue registrado.", ephemeral=True)
+            return
+        if interaction.user.id not in (self.p1.id, self.p2.id):
+            await interaction.response.send_message("⚠️ Solo los dos jugadores pueden confirmar.", ephemeral=True)
+            return
+
+        tp_a = self.parsed["players"][0]
+        tp_b = self.parsed["players"][1]
+        p1_data, p2_data = (tp_b, tp_a) if swapped else (tp_a, tp_b)
+        embed, ok_msg = await self.cog._save_tetrio_result(self.p1, self.p2, p1_data, p2_data, self.parsed)
+        self.finished = True
+        self.stop()
+        _disable_all(self)
+        await interaction.response.edit_message(content=ok_msg, embed=embed, view=self)
+
+    async def _assign_normal(self, interaction: discord.Interaction) -> None:
+        await self._finalize(interaction, swapped=False)
+
+    async def _assign_swapped(self, interaction: discord.Interaction) -> None:
+        await self._finalize(interaction, swapped=True)
+
+    async def on_timeout(self) -> None:
+        if self.finished:
+            return
+        _disable_all(self)
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+
+# ======================================================================
+# Cog principal del Módulo 5 + Duelos Externos
 # ======================================================================
 
 
 class GamesCog(commands.Cog):
-    """Módulo 5: Ruleta colaborativa y duelos 1v1 (PPT, Gato y Conecta 4)."""
+    """Módulo 5: Ruleta colaborativa y duelos 1v1 (nativos + Lichess, Showdown, TETR.IO)."""
 
     HELP_METADATA: dict[str, Any] = {
         "key": "duelos",
         "title": "Ruleta y Duelos",
         "emoji": "🎲",
-        "description": "Ruleta colaborativa y duelos 1v1 con botones interactivos (PPT, Gato, Conecta 4).",
+        "description": "Ruleta colaborativa y duelos 1v1 (PPT, Gato, Conecta 4, Lichess, Showdown, TETR.IO).",
         "commands": [
             {
                 "name": "/ruleta",
@@ -1044,6 +1597,27 @@ class GamesCog(commands.Cog):
                 "example": "/duelo conecta4 rival:@usuario",
                 "admin": False,
             },
+            {
+                "name": "/duelo ajedrez",
+                "usage": "/duelo ajedrez @rival [ritmo]",
+                "description": "Crea o verifica una partida 1v1 de Lichess y la guarda en /ranking.",
+                "example": "/duelo ajedrez rival:@usuario ritmo:5+0",
+                "admin": False,
+            },
+            {
+                "name": "/duelo pokemon",
+                "usage": "/duelo pokemon @rival [formato]",
+                "description": "Abre un duelo de Pokémon Showdown y valida el link del replay.",
+                "example": "/duelo pokemon rival:@usuario formato:gen9randombattle",
+                "admin": False,
+            },
+            {
+                "name": "/duelo tetrio",
+                "usage": "/duelo tetrio @rival archivo.ttrm",
+                "description": "Valida un replay .ttrm de TETR.IO y guarda ganador + APM/PPS/VS.",
+                "example": "/duelo tetrio rival:@usuario archivo:replay.ttrm",
+                "admin": False,
+            },
         ],
     }
 
@@ -1054,7 +1628,10 @@ class GamesCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self.lichess = LichessClient(settings.lichess_api_token)
+        self.showdown = ShowdownClient()
         self._active_timed_views: set[_TimedDuelView] = set()
+        self._external_polls: set[asyncio.Task[None]] = set()
 
     def register_timed_view(self, view: _TimedDuelView) -> None:
         self._active_timed_views.add(view)
@@ -1062,11 +1639,121 @@ class GamesCog(commands.Cog):
     def unregister_timed_view(self, view: _TimedDuelView) -> None:
         self._active_timed_views.discard(view)
 
+    def register_external_poll(self, task: asyncio.Task[None]) -> None:
+        self._external_polls.add(task)
+
+    def unregister_external_poll(self, task: asyncio.Task[None]) -> None:
+        self._external_polls.discard(task)
+
     async def cog_unload(self) -> None:
         for view in list(self._active_timed_views):
             view.cancel_turn_timer()
             view.stop()
         self._active_timed_views.clear()
+        for task in list(self._external_polls):
+            task.cancel()
+        self._external_polls.clear()
+        await self.lichess.close()
+        await self.showdown.close()
+
+    async def record_match_result(
+        self,
+        game: str,
+        p1: discord.Member,
+        p2: discord.Member,
+        *,
+        winner: discord.Member | None,
+        is_draw: bool = False,
+        external_match_id: str | None = None,
+        summary: str = "",
+        p1_metrics: dict[str, Any] | None = None,
+        p2_metrics: dict[str, Any] | None = None,
+    ) -> bool:
+        try:
+            return await self.bot.db.record_game_match(  # type: ignore[attr-defined]
+                p1.guild.id,
+                game,
+                p1.id,
+                p1.display_name,
+                p2.id,
+                p2.display_name,
+                winner_id=winner.id if winner is not None else None,
+                is_draw=is_draw,
+                external_match_id=external_match_id,
+                summary=summary,
+                p1_metrics=p1_metrics,
+                p2_metrics=p2_metrics,
+                created_at=settings.now().isoformat(),
+            )
+        except Exception as exc:
+            logger.warning("No se pudo registrar partida '%s' en SQLite: %s", game, exc)
+            return False
+
+    async def _save_tetrio_result(
+        self,
+        p1: discord.Member,
+        p2: discord.Member,
+        p1_data: dict[str, Any],
+        p2_data: dict[str, Any],
+        parsed: dict[str, Any],
+    ) -> tuple[discord.Embed, str]:
+        p1_wins = int(p1_data["wins"])
+        p2_wins = int(p2_data["wins"])
+        if p1_wins > p2_wins:
+            winner: discord.Member | None = p1
+            is_draw = False
+        elif p2_wins > p1_wins:
+            winner = p2
+            is_draw = False
+        else:
+            winner = None
+            is_draw = True
+
+        score_str = f"{p1_wins}-{p2_wins}"
+        recorded = await self.record_match_result(
+            "tetrio",
+            p1,
+            p2,
+            winner=winner,
+            is_draw=is_draw,
+            external_match_id=parsed["match_id"],
+            summary=f"{score_str} ({p1_data['username']} vs {p2_data['username']})",
+            p1_metrics=build_tetrio_metrics_delta(p1_data, p2_wins),
+            p2_metrics=build_tetrio_metrics_delta(p2_data, p1_wins),
+        )
+
+        if is_draw:
+            title = f"🤝 Empate en TETR.IO ({score_str})"
+            color = DRAW_COLOR
+        else:
+            assert winner is not None
+            title = f"🏆 ¡Gana {winner.display_name} en TETR.IO! ({score_str})"
+            color = WIN_COLOR
+
+        embed = discord.Embed(title=title, color=color)
+        embed.add_field(
+            name=f"🧱 {p1.display_name} (`{p1_data['username']}`)",
+            value=(
+                f"Rondas: **{p1_wins}**\n"
+                f"APM: **{p1_data['apm']:.2f}** • PPS: **{p1_data['pps']:.2f}** • VS: **{p1_data['vs']:.2f}**"
+            ),
+            inline=True,
+        )
+        embed.add_field(
+            name=f"🧱 {p2.display_name} (`{p2_data['username']}`)",
+            value=(
+                f"Rondas: **{p2_wins}**\n"
+                f"APM: **{p2_data['apm']:.2f}** • PPS: **{p2_data['pps']:.2f}** • VS: **{p2_data['vs']:.2f}**"
+            ),
+            inline=True,
+        )
+        embed.set_footer(text=_footer_time(f"Replay {parsed['match_id']}"))
+        msg = (
+            "✅ Replay `.ttrm` validado y guardado en `/ranking`."
+            if recorded
+            else "ℹ️ Este replay ya estaba registrado previamente (no se duplicaron stats)."
+        )
+        return embed, msg
 
     async def start_duel_on_interaction(
         self,
@@ -1185,6 +1872,277 @@ class GamesCog(commands.Cog):
     @app_commands.describe(rival="Usuario al que quieres retar.")
     async def duelo_conecta4(self, interaction: discord.Interaction, rival: discord.Member) -> None:
         await self._send_challenge(interaction, "conecta4", rival)
+
+    @duelo_group.command(
+        name="ajedrez",
+        description="Crea o verifica un duelo 1v1 de Ajedrez en Lichess.",
+    )
+    @app_commands.describe(
+        rival="Usuario al que quieres retar.",
+        ritmo="Control de tiempo (minutos + incremento).",
+    )
+    @app_commands.choices(
+        ritmo=[
+            app_commands.Choice(name="1+0 Bullet", value="60+0"),
+            app_commands.Choice(name="3+2 Blitz", value="180+2"),
+            app_commands.Choice(name="5+0 Blitz", value="300+0"),
+            app_commands.Choice(name="10+0 Rápida", value="600+0"),
+        ]
+    )
+    async def duelo_ajedrez(
+        self,
+        interaction: discord.Interaction,
+        rival: discord.Member,
+        ritmo: app_commands.Choice[str] | None = None,
+    ) -> None:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("⚠️ Solo disponible dentro de *La Pingüina*.", ephemeral=True)
+            return
+        if rival.bot or rival.id == interaction.user.id:
+            await interaction.response.send_message("⚠️ Elige a otro miembro real del servidor.", ephemeral=True)
+            return
+
+        clock_str = ritmo.value if ritmo is not None else "300+0"
+        limit_s, inc_s = (int(p) for p in clock_str.split("+", 1))
+        clock_label = f"{limit_s // 60}+{inc_s}"
+
+        players = [interaction.user, rival]
+        random.shuffle(players)
+        white_p, black_p = players[0], players[1]
+
+        await interaction.response.defer()
+        try:
+            challenge = await self.lichess.create_open_challenge(
+                clock_limit=limit_s,
+                clock_increment=inc_s,
+            )
+            view = LichessDuelView(
+                self,
+                white_p,
+                black_p,
+                game_id=challenge["id"],
+                url_white=challenge["urlWhite"],
+                url_black=challenge["urlBlack"],
+                clock_label=clock_label,
+            )
+            embed = discord.Embed(
+                title=f"♟️ Duelo de Ajedrez — Lichess ({clock_label})",
+                description=(
+                    f"⚪ **Blancas:** {white_p.mention}\n"
+                    f"⚫ **Negras:** {black_p.mention}\n\n"
+                    "Entren cada uno a su botón. Chiyo-Chan revisará automáticamente el resultado "
+                    "y lo guardará en `/ranking` (o pulsen **Verificar resultado** al terminar)."
+                ),
+                color=DUEL_COLOR,
+            )
+            embed.set_footer(text=_footer_time(f"Partida {challenge['id']}"))
+            msg = await interaction.followup.send(
+                content=f"{white_p.mention} vs {black_p.mention}",
+                embed=embed,
+                view=view,
+            )
+            view.message = msg
+        except ExternalGameError as exc:
+            # Fallback manual si no hay LICHESS_API_TOKEN configurado.
+            view = LichessDuelView(self, white_p, black_p, clock_label=clock_label)
+            embed = discord.Embed(
+                title=f"♟️ Duelo de Ajedrez — Lichess ({clock_label})",
+                description=(
+                    f"⚪ **Blancas:** {white_p.mention}\n"
+                    f"⚫ **Negras:** {black_p.mention}\n\n"
+                    f"ℹ️ {exc}\n"
+                    "Al terminar, pulsen **Verificar otro link** y peguen el link de la partida."
+                ),
+                color=DUEL_COLOR,
+            )
+            embed.set_footer(text=_footer_time("Verificación manual"))
+            msg = await interaction.followup.send(
+                content=f"{white_p.mention} vs {black_p.mention}",
+                embed=embed,
+                view=view,
+            )
+            view.message = msg
+
+    @duelo_group.command(
+        name="pokemon",
+        description="Abre un duelo de Pokémon Showdown con verificación por replay.",
+    )
+    @app_commands.describe(
+        rival="Usuario al que quieres retar.",
+        formato="Formato sugerido de la batalla.",
+    )
+    @app_commands.choices(
+        formato=[
+            app_commands.Choice(name="Gen 9 Random Battle", value="gen9randombattle"),
+            app_commands.Choice(name="Gen 9 OU", value="gen9ou"),
+            app_commands.Choice(name="Gen 9 Doubles Random", value="gen9doublesrandombattle"),
+            app_commands.Choice(name="Gen 9 VGC", value="gen9vgc2025regg"),
+            app_commands.Choice(name="Libre", value="libre"),
+        ]
+    )
+    async def duelo_pokemon(
+        self,
+        interaction: discord.Interaction,
+        rival: discord.Member,
+        formato: app_commands.Choice[str] | None = None,
+    ) -> None:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("⚠️ Solo disponible dentro de *La Pingüina*.", ephemeral=True)
+            return
+        if rival.bot or rival.id == interaction.user.id:
+            await interaction.response.send_message("⚠️ Elige a otro miembro real del servidor.", ephemeral=True)
+            return
+
+        fmt_id = formato.value if formato is not None else "gen9randombattle"
+        fmt_label = formato.name if formato is not None else "Gen 9 Random Battle"
+        p1_links = await self.bot.db.get_game_external_links(interaction.guild.id, interaction.user.id)  # type: ignore[attr-defined]
+        p2_links = await self.bot.db.get_game_external_links(interaction.guild.id, rival.id)  # type: ignore[attr-defined]
+        p1_sd = p1_links.get("showdown", "").strip()
+        p2_sd = p2_links.get("showdown", "").strip()
+
+        view = ShowdownDuelView(
+            self,
+            interaction.user,
+            rival,
+            fmt_label,
+            p1_default=p1_sd,
+            p2_default=p2_sd,
+        )
+        embed = discord.Embed(
+            title=f"⚡ Duelo de Pokémon Showdown — {fmt_label}",
+            description=(
+                f"{interaction.user.mention} vs {rival.mention}\n\n"
+                "1. Entren a **Pokémon Showdown** y échense la batalla.\n"
+                "2. Al terminar, denle clic a **Upload and share replay**.\n"
+                "3. Pulsen **Subir replay y verificar** aquí para registrar el resultado en `/ranking`."
+            ),
+            color=DUEL_COLOR,
+        )
+
+        challenge_lines: list[str] = []
+        fmt_suffix = "" if fmt_id == "libre" else f", {fmt_id}"
+        if p2_sd:
+            challenge_lines.append(
+                f"• Para **{interaction.user.display_name}**: `/challenge {p2_sd}{fmt_suffix}`"
+            )
+        if p1_sd:
+            challenge_lines.append(
+                f"• Para **{rival.display_name}**: `/challenge {p1_sd}{fmt_suffix}`"
+            )
+        if challenge_lines:
+            embed.add_field(
+                name="📋 Comando rápido para retar en Showdown",
+                value="\n".join(challenge_lines),
+                inline=False,
+            )
+        else:
+            embed.add_field(
+                name="💡 Cómo retarse rápido",
+                value=(
+                    "Usen **Find a user** en la portada de Showdown "
+                    "(o vinculen sus cuentas con `/ranking vincular showdown <usuario>` para mostrar aquí el `/challenge` listo)."
+                ),
+                inline=False,
+            )
+
+        embed.set_footer(text=_footer_time("Tip: usa /ranking vincular showdown <usuario>"))
+        await interaction.response.send_message(
+            content=f"{rival.mention}",
+            embed=embed,
+            view=view,
+        )
+        view.message = await interaction.original_response()
+
+    @duelo_group.command(
+        name="tetrio",
+        description="Valida un replay .ttrm de TETR.IO y guarda ganador + APM/PPS/VS.",
+    )
+    @app_commands.describe(
+        rival="Usuario contra el que jugaste.",
+        archivo="Archivo de replay .ttrm exportado desde TETR.IO.",
+        tu_usuario_tetrio="Tu usuario exacto en TETR.IO (opcional si ya lo vinculaste).",
+        rival_usuario_tetrio="Usuario exacto del rival en TETR.IO (opcional si ya lo vinculó).",
+    )
+    async def duelo_tetrio(
+        self,
+        interaction: discord.Interaction,
+        rival: discord.Member,
+        archivo: discord.Attachment,
+        tu_usuario_tetrio: str | None = None,
+        rival_usuario_tetrio: str | None = None,
+    ) -> None:
+        if interaction.guild is None or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message("⚠️ Solo disponible dentro de *La Pingüina*.", ephemeral=True)
+            return
+        if rival.bot or rival.id == interaction.user.id:
+            await interaction.response.send_message("⚠️ Elige a otro miembro real del servidor.", ephemeral=True)
+            return
+        if not archivo.filename.lower().endswith(".ttrm"):
+            await interaction.response.send_message(
+                "⚠️ El archivo debe ser un replay **`.ttrm`** exportado desde TETR.IO.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer()
+        try:
+            raw_bytes = await archivo.read()
+            parsed = parse_ttrm_replay(raw_bytes)
+        except ExternalGameError as exc:
+            await interaction.followup.send(f"⚠️ {exc}")
+            return
+        except Exception as exc:
+            await interaction.followup.send(f"⚠️ No se pudo leer el archivo adjunto: {exc}")
+            return
+
+        p1 = interaction.user
+        p2 = rival
+        p1_links = await self.bot.db.get_game_external_links(interaction.guild.id, p1.id)  # type: ignore[attr-defined]
+        p2_links = await self.bot.db.get_game_external_links(interaction.guild.id, p2.id)  # type: ignore[attr-defined]
+
+        p1_name_hint = (tu_usuario_tetrio or p1_links.get("tetrio") or "").strip().lower()
+        p2_name_hint = (rival_usuario_tetrio or p2_links.get("tetrio") or "").strip().lower()
+
+        by_user = {str(pl["username"]).lower(): pl for pl in parsed["players"]}
+        if p1_name_hint and p2_name_hint and p1_name_hint in by_user and p2_name_hint in by_user and p1_name_hint != p2_name_hint:
+            embed, ok_msg = await self._save_tetrio_result(
+                p1,
+                p2,
+                by_user[p1_name_hint],
+                by_user[p2_name_hint],
+                parsed,
+            )
+            await interaction.followup.send(content=ok_msg, embed=embed)
+            return
+
+        # Si solo uno coincide y hay exactamente 2 jugadores, inferir el otro.
+        top2 = parsed["players"][:2]
+        if len(top2) == 2:
+            a_low = top2[0]["username"].lower()
+            b_low = top2[1]["username"].lower()
+            if p1_name_hint == a_low or p2_name_hint == b_low:
+                embed, ok_msg = await self._save_tetrio_result(p1, p2, top2[0], top2[1], parsed)
+                await interaction.followup.send(content=ok_msg, embed=embed)
+                return
+            if p1_name_hint == b_low or p2_name_hint == a_low:
+                embed, ok_msg = await self._save_tetrio_result(p1, p2, top2[1], top2[0], parsed)
+                await interaction.followup.send(content=ok_msg, embed=embed)
+                return
+
+        view = TetrioConfirmView(self, p1, p2, parsed)
+        embed = discord.Embed(
+            title="🧱 Confirmar jugadores del replay TETR.IO",
+            description=(
+                f"Encontré estos jugadores en `{archivo.filename}` (**{parsed['score_str']}**):\n"
+                f"• `{top2[0]['username']}` — {top2[0]['wins']} ronda(s), APM {top2[0]['apm']:.1f}, PPS {top2[0]['pps']:.2f}, VS {top2[0]['vs']:.1f}\n"
+                f"• `{top2[1]['username']}` — {top2[1]['wins']} ronda(s), APM {top2[1]['apm']:.1f}, PPS {top2[1]['pps']:.2f}, VS {top2[1]['vs']:.1f}\n\n"
+                "Elige quién corresponde a cada jugador de Discord:"
+            ),
+            color=DUEL_COLOR,
+        )
+        embed.set_footer(text=_footer_time("Tip: usa /ranking vincular tetrio <usuario>"))
+        msg = await interaction.followup.send(embed=embed, view=view)
+        view.message = msg
 
 
 async def setup(bot: commands.Bot) -> None:

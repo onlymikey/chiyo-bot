@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Chiyo-Chan Watch Party — La Pingüina</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+  <script src="/static/vendor/hls.min.js"></script>
+</head>
+<body>
+  <div id="app" class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <span class="badge">🐧</span>
+        <div>
+          <h1 id="media-title">Esperando función en La Pingüina...</h1>
+          <p id="status-line" class="muted">Usa <code>/cine ver &lt;título&gt;</code> en Discord para cargar una peli o episodio.</p>
+        </div>
+      </div>
+      <div class="meta">
+        <span id="host-pill" class="pill">Host: —</span>
+        <span id="viewers-pill" class="pill">👀 0</span>
+        <button id="lock-btn" class="icon-btn" title="Bloquear/desbloquear control al host">🔒</button>
+      </div>
+    </header>
+
+    <main id="stage" class="stage">
+      <video id="video" playsinline></video>
+      <div id="empty-overlay" class="empty-overlay">
+        <div class="empty-card">
+          <div class="empty-emoji">🎬</div>
+          <h2>Sala lista</h2>
+          <p>En Discord ejecuta <code>/cine ver &lt;título&gt;</code> y pulsa <strong>Reproducir en mi VC</strong> para empezar.</p>
+          <p id="conn-state" class="muted small">Conectando...</p>
+        </div>
+      </div>
+      <div id="toast" class="toast hidden"></div>
+    </main>
+
+    <footer class="controls">
+      <button id="play-btn" class="primary-btn" title="Play / Pausa">▶️</button>
+      <span id="time-current" class="time">00:00</span>
+      <input id="seek-bar" type="range" min="0" max="100" step="0.5" value="0" />
+      <span id="time-total" class="time">00:00</span>
+
+      <div class="track-selects">
+        <label title="Audio">
+          🔊
+          <select id="audio-select" disabled>
+            <option value="">Audio</option>
+          </select>
+        </label>
+        <label title="Subtítulos">
+          💬
+          <select id="sub-select" disabled>
+            <option value="0">Sin subs</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="vol-group">
+        <button id="mute-btn" class="icon-btn" title="Silenciar local">🔉</button>
+        <input id="volume-bar" type="range" min="0" max="1" step="0.05" value="1" />
+      </div>
+
+      <button id="fs-btn" class="icon-btn" title="Pantalla completa">⛶</button>
+    </footer>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

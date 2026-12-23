@@ -80,6 +80,38 @@ services:
     networks:
       - chiyo-net
 
+  watchparty:
+    build: ./watchparty
+    image: chiyo-watchparty:latest
+    container_name: chiyo-watchparty
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=${TIMEZONE:-America/Mexico_City}
+      - PLEX_PROXY_PREFIX=/.proxy/plex
+      - PLEX_TOKEN_FILE=/app/data/plex_auth.json
+    ports:
+      - "127.0.0.1:8088:8080"
+    volumes:
+      - ./data:/app/data
+    networks:
+      - chiyo-net
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: chiyo-cloudflared
+    restart: unless-stopped
+    profiles:
+      - tunnel
+    depends_on:
+      - watchparty
+    command: tunnel --no-autoupdate run
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARE_TUNNEL_TOKEN:-}
+    networks:
+      - chiyo-net
+
 networks:
   chiyo-net:
     driver: bridge

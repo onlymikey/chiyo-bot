@@ -14,10 +14,12 @@ UPCOMING_MODULES: tuple[tuple[str, str, str], ...] = (
     ("musica", "🎵 Música", "Reproducción con Lavalink v4 (YouTube / Spotify / SoundCloud)."),
     ("tts", "🗣️ TTS", "edge-tts con canales automáticos, voces por usuario y audio ducking."),
     ("sleep", "😴 Sleep Timer", "Desconexión en seco programada del canal de voz."),
-    ("duelos", "🎲 Ruleta y Duelos", "Ruleta colaborativa y duelos 1v1 (PPT, Gato, Conecta 4)."),
+    ("duelos", "🎲 Ruleta y Duelos", "Ruleta colaborativa y duelos 1v1 (PPT, Gato, Conecta 4, Lichess, Showdown, TETR.IO)."),
+    ("ranking", "🏆 Ranking y Stats", "Leaderboard local de duelos y métricas avanzadas (Lichess, Showdown, TETR.IO)."),
     ("servidores", "🖥️ Servidores", "Monitoreo y alertas de servidores Minecraft y Source/Steam."),
     ("calendario", "📅 Calendario MX", "Aniversario, cumpleaños, eventos y festivos de México."),
     ("roast", "🔥 Roast Musical", "Stats de ListenBrainz (sin API key) y roast semanal/mensual/anual con IA."),
+    ("cine", "🎬 Cine / Watch Party", "Watch Party sincronizado con Plex en una Discord Activity."),
 )
 
 CHIYO_COLOR = discord.Color.from_rgb(244, 162, 97)

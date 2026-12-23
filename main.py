@@ -19,9 +19,11 @@ PRIMARY_COGS: tuple[str, ...] = (
     "cogs.tts",
     "cogs.sleep",
     "cogs.games",
+    "cogs.leaderboard",
     "cogs.server_monitor",
     "cogs.calendar_events",
     "cogs.music_roast",
+    "cogs.cine",
 )
 # Osaka ejecuta el worker de voz secundario para audio ducking de TTS sin duplicar slash commands.
 SECONDARY_COGS: tuple[str, ...] = ("cogs.osaka_tts",)

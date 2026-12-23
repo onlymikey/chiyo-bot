@@ -272,6 +272,61 @@ class Database:
             ON roast_awards (guild_id, period_type, period_key, user_id)
             """
         )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS game_matches (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                guild_id INTEGER NOT NULL,
+                game TEXT NOT NULL,
+                p1_id INTEGER NOT NULL,
+                p1_name TEXT NOT NULL,
+                p2_id INTEGER NOT NULL,
+                p2_name TEXT NOT NULL,
+                winner_id INTEGER,
+                is_draw INTEGER NOT NULL DEFAULT 0,
+                external_match_id TEXT,
+                summary TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE UNIQUE INDEX IF NOT EXISTS idx_game_matches_ext
+            ON game_matches (guild_id, game, external_match_id)
+            WHERE external_match_id IS NOT NULL
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS game_player_stats (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                display_name TEXT NOT NULL,
+                game TEXT NOT NULL,
+                wins INTEGER NOT NULL DEFAULT 0,
+                losses INTEGER NOT NULL DEFAULT 0,
+                draws INTEGER NOT NULL DEFAULT 0,
+                current_streak INTEGER NOT NULL DEFAULT 0,
+                best_streak INTEGER NOT NULL DEFAULT 0,
+                metrics_json TEXT NOT NULL DEFAULT '{}',
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (guild_id, user_id, game)
+            )
+            """
+        )
+        await conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS game_external_links (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                platform TEXT NOT NULL,
+                username TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                PRIMARY KEY (guild_id, user_id, platform)
+            )
+            """
+        )
         await conn.commit()
 
         self._conn = conn
@@ -1317,3 +1372,374 @@ class Database:
             tuple(params),
         )
         return [dict(r) for r in rows]
+
+    # ------------------------------------------------------------------
+    # Helpers de Leaderboard y Duelos Externos (Juegos)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _merge_game_metrics(existing: dict[str, Any], delta: dict[str, Any]) -> dict[str, Any]:
+        merged: dict[str, Any] = dict(existing or {})
+        for key, value in (delta or {}).items():
+            if value is None:
+                continue
+            if key.startswith(("sum_", "count_", "rounds_", "matches_")):
+                prev = merged.get(key, 0)
+                if isinstance(prev, float) or isinstance(value, float):
+                    merged[key] = round(float(prev) + float(value), 4)
+                else:
+                    merged[key] = int(prev) + int(value)
+            elif key.startswith("max_"):
+                prev = merged.get(key)
+                if prev is None:
+                    merged[key] = value
+                else:
+                    merged[key] = max(float(prev), float(value)) if (isinstance(prev, float) or isinstance(value, float)) else max(int(prev), int(value))
+            else:
+                merged[key] = value
+        return merged
+
+    async def record_game_match(
+        self,
+        guild_id: int,
+        game: str,
+        p1_id: int,
+        p1_name: str,
+        p2_id: int,
+        p2_name: str,
+        *,
+        winner_id: int | None,
+        is_draw: bool = False,
+        external_match_id: str | None = None,
+        summary: str = "",
+        p1_metrics: dict[str, Any] | None = None,
+        p2_metrics: dict[str, Any] | None = None,
+        created_at: str,
+    ) -> bool:
+        """Registra una partida y actualiza stats/rachas/métricas de ambos jugadores atómicamente."""
+        conn = self._require_conn()
+        ext_id = external_match_id.strip() if external_match_id else None
+        async with self._write_lock:
+            if ext_id is not None:
+                async with conn.execute(
+                    """
+                    SELECT 1 FROM game_matches
+                    WHERE guild_id = ? AND game = ? AND external_match_id = ?
+                    LIMIT 1
+                    """,
+                    (guild_id, game, ext_id),
+                ) as cursor:
+                    if await cursor.fetchone() is not None:
+                        return False
+
+            await conn.execute(
+                """
+                INSERT INTO game_matches (
+                    guild_id, game, p1_id, p1_name, p2_id, p2_name,
+                    winner_id, is_draw, external_match_id, summary, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    guild_id,
+                    game,
+                    int(p1_id),
+                    p1_name.strip(),
+                    int(p2_id),
+                    p2_name.strip(),
+                    int(winner_id) if winner_id is not None else None,
+                    1 if is_draw else 0,
+                    ext_id,
+                    summary[:300],
+                    created_at,
+                ),
+            )
+
+            players_info = (
+                (int(p1_id), p1_name.strip(), p1_metrics or {}),
+                (int(p2_id), p2_name.strip(), p2_metrics or {}),
+            )
+            for uid, uname, metrics_delta in players_info:
+                async with conn.execute(
+                    """
+                    SELECT wins, losses, draws, current_streak, best_streak, metrics_json
+                    FROM game_player_stats
+                    WHERE guild_id = ? AND user_id = ? AND game = ?
+                    """,
+                    (guild_id, uid, game),
+                ) as cursor:
+                    row = await cursor.fetchone()
+
+                if row is None:
+                    wins = losses = draws = cur_streak = best_streak = 0
+                    existing_metrics: dict[str, Any] = {}
+                else:
+                    wins = int(row["wins"])
+                    losses = int(row["losses"])
+                    draws = int(row["draws"])
+                    cur_streak = int(row["current_streak"])
+                    best_streak = int(row["best_streak"])
+                    existing_metrics = json.loads(str(row["metrics_json"])) if row["metrics_json"] else {}
+
+                if is_draw:
+                    draws += 1
+                    cur_streak = 0
+                elif winner_id is not None and uid == int(winner_id):
+                    wins += 1
+                    cur_streak += 1
+                    best_streak = max(best_streak, cur_streak)
+                else:
+                    losses += 1
+                    cur_streak = 0
+
+                merged_metrics = self._merge_game_metrics(existing_metrics, metrics_delta)
+                await conn.execute(
+                    """
+                    INSERT INTO game_player_stats (
+                        guild_id, user_id, display_name, game,
+                        wins, losses, draws, current_streak, best_streak, metrics_json, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id, user_id, game) DO UPDATE SET
+                        display_name = excluded.display_name,
+                        wins = excluded.wins,
+                        losses = excluded.losses,
+                        draws = excluded.draws,
+                        current_streak = excluded.current_streak,
+                        best_streak = excluded.best_streak,
+                        metrics_json = excluded.metrics_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        guild_id,
+                        uid,
+                        uname,
+                        game,
+                        wins,
+                        losses,
+                        draws,
+                        cur_streak,
+                        best_streak,
+                        json.dumps(merged_metrics, ensure_ascii=False),
+                        created_at,
+                    ),
+                )
+
+            await conn.commit()
+            return True
+
+    async def get_leaderboard(
+        self,
+        guild_id: int,
+        *,
+        game: str | None = None,
+        limit: int = 15,
+    ) -> list[dict[str, Any]]:
+        if game is not None:
+            rows = await self.fetchall(
+                """
+                SELECT user_id, display_name, game, wins, losses, draws,
+                       current_streak, best_streak, metrics_json, updated_at
+                FROM game_player_stats
+                WHERE guild_id = ? AND game = ?
+                ORDER BY wins DESC, best_streak DESC, losses ASC, display_name COLLATE NOCASE ASC
+                LIMIT ?
+                """,
+                (guild_id, game, int(limit)),
+            )
+            return [
+                {
+                    "user_id": int(r["user_id"]),
+                    "display_name": str(r["display_name"]),
+                    "game": str(r["game"]),
+                    "wins": int(r["wins"]),
+                    "losses": int(r["losses"]),
+                    "draws": int(r["draws"]),
+                    "current_streak": int(r["current_streak"]),
+                    "best_streak": int(r["best_streak"]),
+                    "metrics": json.loads(str(r["metrics_json"])) if r["metrics_json"] else {},
+                }
+                for r in rows
+            ]
+
+        rows = await self.fetchall(
+            """
+            SELECT user_id,
+                   MAX(display_name) AS display_name,
+                   SUM(wins) AS wins,
+                   SUM(losses) AS losses,
+                   SUM(draws) AS draws,
+                   MAX(best_streak) AS best_streak
+            FROM game_player_stats
+            WHERE guild_id = ?
+            GROUP BY user_id
+            ORDER BY wins DESC, best_streak DESC, losses ASC, display_name COLLATE NOCASE ASC
+            LIMIT ?
+            """,
+            (guild_id, int(limit)),
+        )
+        return [
+            {
+                "user_id": int(r["user_id"]),
+                "display_name": str(r["display_name"]),
+                "game": None,
+                "wins": int(r["wins"]),
+                "losses": int(r["losses"]),
+                "draws": int(r["draws"]),
+                "current_streak": 0,
+                "best_streak": int(r["best_streak"]),
+                "metrics": {},
+            }
+            for r in rows
+        ]
+
+    async def get_player_game_stats(self, guild_id: int, user_id: int) -> list[dict[str, Any]]:
+        rows = await self.fetchall(
+            """
+            SELECT user_id, display_name, game, wins, losses, draws,
+                   current_streak, best_streak, metrics_json, updated_at
+            FROM game_player_stats
+            WHERE guild_id = ? AND user_id = ?
+            ORDER BY wins DESC, game ASC
+            """,
+            (guild_id, int(user_id)),
+        )
+        return [
+            {
+                "user_id": int(r["user_id"]),
+                "display_name": str(r["display_name"]),
+                "game": str(r["game"]),
+                "wins": int(r["wins"]),
+                "losses": int(r["losses"]),
+                "draws": int(r["draws"]),
+                "current_streak": int(r["current_streak"]),
+                "best_streak": int(r["best_streak"]),
+                "metrics": json.loads(str(r["metrics_json"])) if r["metrics_json"] else {},
+            }
+            for r in rows
+        ]
+
+    async def list_recent_matches(
+        self,
+        guild_id: int,
+        *,
+        user_id: int | None = None,
+        game: str | None = None,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        clauses = ["guild_id = ?"]
+        params: list[Any] = [guild_id]
+        if user_id is not None:
+            clauses.append("(p1_id = ? OR p2_id = ?)")
+            params.extend([int(user_id), int(user_id)])
+        if game is not None:
+            clauses.append("game = ?")
+            params.append(game)
+        params.append(int(limit))
+        where_sql = " AND ".join(clauses)
+        rows = await self.fetchall(
+            f"""
+            SELECT id, guild_id, game, p1_id, p1_name, p2_id, p2_name,
+                   winner_id, is_draw, external_match_id, summary, created_at
+            FROM game_matches
+            WHERE {where_sql}
+            ORDER BY created_at DESC, id DESC
+            LIMIT ?
+            """,
+            tuple(params),
+        )
+        return [dict(r) for r in rows]
+
+    async def get_head_to_head(
+        self,
+        guild_id: int,
+        user1_id: int,
+        user2_id: int,
+        *,
+        game: str | None = None,
+    ) -> dict[str, Any]:
+        u1 = int(user1_id)
+        u2 = int(user2_id)
+        clauses = [
+            "guild_id = ?",
+            "((p1_id = ? AND p2_id = ?) OR (p1_id = ? AND p2_id = ?))",
+        ]
+        params: list[Any] = [guild_id, u1, u2, u2, u1]
+        if game is not None:
+            clauses.append("game = ?")
+            params.append(game)
+        where_sql = " AND ".join(clauses)
+        rows = await self.fetchall(
+            f"""
+            SELECT id, game, p1_id, p1_name, p2_id, p2_name,
+                   winner_id, is_draw, summary, created_at
+            FROM game_matches
+            WHERE {where_sql}
+            ORDER BY created_at DESC, id DESC
+            """,
+            tuple(params),
+        )
+        u1_wins = u2_wins = draws = 0
+        for r in rows:
+            if int(r["is_draw"]):
+                draws += 1
+            elif r["winner_id"] is not None:
+                wid = int(r["winner_id"])
+                if wid == u1:
+                    u1_wins += 1
+                elif wid == u2:
+                    u2_wins += 1
+        return {
+            "u1_wins": u1_wins,
+            "u2_wins": u2_wins,
+            "draws": draws,
+            "total": len(rows),
+            "recent": [dict(r) for r in rows[:5]],
+        }
+
+    async def set_game_external_link(
+        self,
+        guild_id: int,
+        user_id: int,
+        platform: str,
+        username: str,
+        updated_at: str,
+    ) -> None:
+        await self.execute(
+            """
+            INSERT INTO game_external_links (guild_id, user_id, platform, username, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, user_id, platform) DO UPDATE SET
+                username = excluded.username,
+                updated_at = excluded.updated_at
+            """,
+            (guild_id, int(user_id), platform.strip().lower(), username.strip(), updated_at),
+        )
+
+    async def get_game_external_links(self, guild_id: int, user_id: int) -> dict[str, str]:
+        rows = await self.fetchall(
+            """
+            SELECT platform, username
+            FROM game_external_links
+            WHERE guild_id = ? AND user_id = ?
+            """,
+            (guild_id, int(user_id)),
+        )
+        return {str(r["platform"]): str(r["username"]) for r in rows}
+
+    async def find_user_by_external_link(
+        self,
+        guild_id: int,
+        platform: str,
+        username: str,
+    ) -> int | None:
+        row = await self.fetchone(
+            """
+            SELECT user_id
+            FROM game_external_links
+            WHERE guild_id = ? AND platform = ? AND username = ? COLLATE NOCASE
+            LIMIT 1
+            """,
+            (guild_id, platform.strip().lower(), username.strip()),
+        )
+        return int(row["user_id"]) if row is not None else None

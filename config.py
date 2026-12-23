@@ -56,6 +56,9 @@ class Settings:
     calendar_daily_hour: int
     calendar_daily_minute: int
     lastfm_api_key: str
+    lichess_api_token: str
+    watchparty_internal_url: str
+    watchparty_internal_secret: str
     llm_base_url: str
     llm_api_key: str
     llm_model: str
@@ -122,6 +125,12 @@ class Settings:
                 0, min(59, int(os.getenv("CALENDAR_DAILY_MINUTE", "0").strip()))
             ),
             lastfm_api_key=os.getenv("LASTFM_API_KEY", "").strip(),
+            lichess_api_token=os.getenv("LICHESS_API_TOKEN", "").strip(),
+            watchparty_internal_url=os.getenv(
+                "WATCHPARTY_INTERNAL_URL",
+                "http://watchparty:8080",
+            ).strip(),
+            watchparty_internal_secret=os.getenv("WATCHPARTY_INTERNAL_SECRET", "").strip(),
             llm_base_url=os.getenv(
                 "LLM_BASE_URL",
                 "https://generativelanguage.googleapis.com/v1beta/openai/",

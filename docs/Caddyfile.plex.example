@@ -1,0 +1,15 @@
+# Ejemplo de Caddyfile para el servidor Plex de tu amigo.
+# Caddy obtiene y renueva el certificado HTTPS (Let's Encrypt) automáticamente.
+# Requisitos en su router: abrir/redirigir puertos 80 y 443 TCP hacia esa máquina.
+# Requisitos en DNS (Cloudflare): registro A de plex.onlymikey.dev -> IP pública de tu amigo
+#   en modo "DNS only" (nube GRIS, NO proxied por Cloudflare).
+
+plex.onlymikey.dev {
+	reverse_proxy localhost:32400
+
+	header {
+		Access-Control-Allow-Origin "*"
+		Access-Control-Allow-Methods "GET, POST, PUT, OPTIONS"
+		Access-Control-Allow-Headers "*"
+	}
+}
