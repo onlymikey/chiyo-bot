@@ -150,6 +150,7 @@ async def _load_item_into_room(
             session_id=room.playback_session_id,
             client_id=plex.client_id,
             burn_subtitles=burn_subs,
+            source_height=item.get("video_height"),
         )
     except Exception as exc:
         logger.warning("Aviso preparando decision HLS en Plex (%s): %s", item["rating_key"], exc)
@@ -229,6 +230,7 @@ async def create_viewer_stream(channel_id: str, body: StreamRequest) -> dict[str
 
     burn_subs = bool(room.selected_subtitle_id and room.selected_subtitle_id > 0)
     rating_key = str(room.media["rating_key"])
+    source_height = room.media.get("video_height")
     try:
         await plex.prepare_transcode_decision(
             rating_key,
@@ -236,6 +238,7 @@ async def create_viewer_stream(channel_id: str, body: StreamRequest) -> dict[str
             client_id=viewer_client_id,
             burn_subtitles=burn_subs,
             quality=quality,
+            source_height=source_height,
         )
     except Exception as exc:
         logger.warning(
@@ -252,6 +255,7 @@ async def create_viewer_stream(channel_id: str, body: StreamRequest) -> dict[str
         client_id=viewer_client_id,
         burn_subtitles=burn_subs,
         quality=quality,
+        source_height=source_height,
     )
     return {"stream_path": stream_path, "quality": quality, "session_id": session_id}
 
@@ -582,6 +586,7 @@ async def websocket_room(websocket: WebSocket, channel_id: str) -> None:
                             session_id=room.playback_session_id,
                             client_id=plex.client_id,
                             burn_subtitles=burn_subs,
+                            source_height=room.media.get("video_height"),
                         )
                     except Exception as exc:
                         logger.warning("Aviso preparando decision HLS tras cambio de pistas: %s", exc)

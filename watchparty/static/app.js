@@ -71,6 +71,14 @@ const audioLockTag = document.getElementById("audio-lock-tag");
 const subLockTag = document.getElementById("sub-lock-tag");
 const fsBtn = document.getElementById("fs-btn");
 
+const touchCenterControls = document.getElementById("touch-center-controls");
+const touchBack10Btn = document.getElementById("touch-back10-btn");
+const touchPlayBtn = document.getElementById("touch-play-btn");
+const touchFwd10Btn = document.getElementById("touch-fwd10-btn");
+
+const skipMarkerBtn = document.getElementById("skip-marker-btn");
+const skipMarkerLabel = document.getElementById("skip-marker-label");
+
 const upNextCard = document.getElementById("up-next-card");
 const upNextThumb = document.getElementById("up-next-thumb");
 const upNextLabel = document.getElementById("up-next-label");
@@ -95,10 +103,12 @@ const episodesList = document.getElementById("episodes-list");
 const params = new URLSearchParams(window.location.search);
 const isDiscordActivity =
   params.has("frame_id") || window.location.hostname.includes("discordsays.com");
+const isTouchDevice =
+  window.matchMedia("(pointer: coarse)").matches || navigator.maxTouchPoints > 0;
 
 const QUALITY_STORAGE_KEY = "chiyo_wp_quality";
 const DEFAULT_QUALITY_PRESETS = [
-  { key: "auto", label: "Auto" },
+  { key: "auto", label: "Auto (máx. 1080p)" },
   { key: "1080p", label: "1080p (8 Mbps)" },
   { key: "720p", label: "720p (3.5 Mbps)" },
   { key: "480p", label: "480p (1.5 Mbps)" },
@@ -117,8 +127,12 @@ let isBuffering = false;
 let isZenMode = false;
 let hudIdleTimer = null;
 let pulseTimer = null;
+let lastVideoTapAt = 0;
+let singleTapTimer = null;
 let lastEndedKey = null;
 let dismissedUpNextKey = null;
+let renderedUpNextKey = null;
+let activeMarkerAction = null;
 let stallTimestamps = [];
 let lastQualityHintAt = 0;
 let searchTimer = null;
@@ -147,6 +161,7 @@ let channelId = params.get("channel_id") || "demo";
 
 // Initial icon render
 playBtn.innerHTML = ICONS.play;
+touchPlayBtn.innerHTML = ICONS.play;
 muteBtn.innerHTML = ICONS.volHigh;
 lockBtn.innerHTML = ICONS.lock;
 fsBtn.innerHTML = ICONS.expand;
@@ -246,21 +261,10 @@ function updateBufferedBar() {
   seekBuffered.style.width = `${Math.min(100, (end / dur) * 100)}%`;
 }
 
-function updateBackdrop(media) {
-  if (!media) {
-    stageBackdrop.style.backgroundImage = "";
-    stageBackdrop.classList.remove("visible");
-    return;
-  }
-  const artPath = media.art || media.thumb;
-  const url = thumbUrl(artPath, 640, 360);
-  if (url) {
-    stageBackdrop.style.backgroundImage = `url("${url}")`;
-    stageBackdrop.classList.add("visible");
-  } else {
-    stageBackdrop.style.backgroundImage = "";
-    stageBackdrop.classList.remove("visible");
-  }
+function updateBackdrop(_media) {
+  // Barras laterales/superiores siempre en negro puro durante reproducción.
+  stageBackdrop.style.backgroundImage = "";
+  stageBackdrop.classList.remove("visible");
 }
 
 function buildFullStreamUrl(streamPath, state) {
@@ -489,35 +493,109 @@ function toggleFullscreen() {
 });
 
 // ----------------------------------------------------------------------
-// Up Next floating card
+// Up Next floating card & Skip Intro / Outro marker button
 // ----------------------------------------------------------------------
+
+function getActiveMarker(posSec, durSec) {
+  if (!currentState || !currentState.media) return null;
+  const markers = currentState.media.markers || [];
+  for (const m of markers) {
+    const start = Number(m.start_sec || 0);
+    const end = Number(m.end_sec || 0);
+    if (end > start && posSec >= start && posSec < end - 1) {
+      const isFinalCredits =
+        m.type === "credits" && (Boolean(m.final) || (durSec > 0 && end >= durSec - 10));
+      return { ...m, start_sec: start, end_sec: end, is_final: isFinalCredits };
+    }
+  }
+  return null;
+}
 
 function updateUpNextCard() {
   if (!currentState || !currentState.media || !currentState.next_episode) {
     upNextCard.classList.add("hidden");
-    return;
+    renderedUpNextKey = null;
+    return false;
   }
   const nxt = currentState.next_episode;
-  if (dismissedUpNextKey === String(nxt.rating_key)) {
+  const nxtKey = String(nxt.rating_key || "");
+  if (dismissedUpNextKey === nxtKey) {
     upNextCard.classList.add("hidden");
-    return;
+    return false;
   }
   const dur = Number(currentState.media.duration_sec || video.duration || 0);
   const pos = Number(video.currentTime || 0);
   const remaining = dur - pos;
-  const show = dur > 0 && remaining <= 25 && remaining > 0;
+  const activeMarker = getActiveMarker(pos, dur);
+  const inFinalCredits = Boolean(activeMarker && activeMarker.is_final);
+  const show = dur > 0 && ((remaining <= 25 && remaining > 0) || inFinalCredits);
   upNextCard.classList.toggle("hidden", !show);
   if (show) {
-    upNextLabel.textContent = `Siguiente en ${Math.max(1, Math.ceil(remaining))}s`;
+    upNextLabel.textContent =
+      remaining > 0 ? `Siguiente en ${Math.max(1, Math.ceil(remaining))}s` : "Siguiente capítulo";
     upNextTitle.textContent = nxt.title || "Próximo episodio";
-    const tUrl = thumbUrl(nxt.thumb, 240, 135);
-    upNextThumb.src = tUrl || EP_FALLBACK;
-    upNextThumb.onerror = () => {
-      upNextThumb.onerror = null;
-      upNextThumb.src = EP_FALLBACK;
-    };
-    upNextPlayBtn.disabled = !canControl();
+    if (renderedUpNextKey !== nxtKey) {
+      renderedUpNextKey = nxtKey;
+      const tUrl = thumbUrl(nxt.thumb, 240, 135);
+      upNextThumb.src = tUrl || EP_FALLBACK;
+      upNextThumb.onerror = () => {
+        upNextThumb.onerror = null;
+        upNextThumb.src = EP_FALLBACK;
+      };
+    }
+    const allowed = canControl();
+    upNextPlayBtn.disabled = !allowed;
+    upNextPlayBtn.title = allowed ? "Ir al siguiente capítulo" : "Solo el host puede cambiar el capítulo";
   }
+  return show;
+}
+
+function updateSkipMarkerButton(upNextVisible = false) {
+  if (!currentState || !currentState.media) {
+    skipMarkerBtn.classList.add("hidden");
+    activeMarkerAction = null;
+    return;
+  }
+  const dur = Number(currentState.media.duration_sec || video.duration || 0);
+  const pos = Number(video.currentTime || 0);
+  const marker = getActiveMarker(pos, dur);
+  if (!marker) {
+    skipMarkerBtn.classList.add("hidden");
+    activeMarkerAction = null;
+    return;
+  }
+
+  if (marker.type === "intro") {
+    skipMarkerLabel.textContent = "Saltar intro";
+    activeMarkerAction = { type: "seek", targetSec: marker.end_sec, toast: "Intro saltado" };
+    skipMarkerBtn.classList.remove("hidden");
+    return;
+  }
+
+  if (marker.type === "credits") {
+    if (marker.is_final && upNextVisible) {
+      skipMarkerBtn.classList.add("hidden");
+      activeMarkerAction = null;
+      return;
+    }
+    if (marker.is_final && currentState.next_episode) {
+      skipMarkerLabel.textContent = "Siguiente capítulo";
+      activeMarkerAction = { type: "next_episode" };
+    } else {
+      const isEp = currentState.media.type === "episode";
+      skipMarkerLabel.textContent = isEp ? "Saltar outro" : "Saltar créditos";
+      activeMarkerAction = {
+        type: "seek",
+        targetSec: marker.end_sec,
+        toast: isEp ? "Outro saltado" : "Créditos saltados",
+      };
+    }
+    skipMarkerBtn.classList.remove("hidden");
+    return;
+  }
+
+  skipMarkerBtn.classList.add("hidden");
+  activeMarkerAction = null;
 }
 
 // ----------------------------------------------------------------------
@@ -638,12 +716,17 @@ function applyRoomState(state) {
     playBtn.disabled = true;
     back10Btn.disabled = true;
     fwd10Btn.disabled = true;
+    touchCenterControls.classList.add("hidden");
     nextEpBtn.classList.add("hidden");
     seekBar.disabled = true;
     playBtn.innerHTML = ICONS.play;
+    touchPlayBtn.innerHTML = ICONS.play;
     setBuffering(false);
     updateBackdrop(null);
     upNextCard.classList.add("hidden");
+    skipMarkerBtn.classList.add("hidden");
+    renderedUpNextKey = null;
+    activeMarkerAction = null;
     clearHudIdle();
     return;
   }
@@ -666,8 +749,13 @@ function applyRoomState(state) {
   playBtn.disabled = !allowed;
   back10Btn.disabled = !allowed;
   fwd10Btn.disabled = !allowed;
+  touchPlayBtn.disabled = !allowed;
+  touchBack10Btn.disabled = !allowed;
+  touchFwd10Btn.disabled = !allowed;
+  touchCenterControls.classList.remove("hidden");
   seekBar.disabled = !allowed;
   playBtn.innerHTML = state.playing ? ICONS.pause : ICONS.play;
+  touchPlayBtn.innerHTML = state.playing ? ICONS.pause : ICONS.play;
 
   if (state.next_episode) {
     nextEpBtn.classList.remove("hidden");
@@ -676,6 +764,7 @@ function applyRoomState(state) {
   } else {
     nextEpBtn.classList.add("hidden");
     upNextCard.classList.add("hidden");
+    renderedUpNextKey = null;
   }
 
   if (!settingsPopover.classList.contains("hidden")) {
@@ -688,10 +777,16 @@ function applyRoomState(state) {
     loadedQuality = selectedQuality;
     stallTimestamps = [];
     dismissedUpNextKey = null;
+    renderedUpNextKey = null;
+    skipMarkerBtn.classList.add("hidden");
+    activeMarkerAction = null;
     loadViewerStream(state, targetPos);
     scheduleHudIdle();
     return;
   }
+
+  const upNextVisible = updateUpNextCard();
+  updateSkipMarkerButton(upNextVisible);
 
   // Drift correction (> 1.5s) when not buffering or seeking
   if (!isSeeking && !isBuffering && video.readyState >= 1 && Math.abs(video.currentTime - targetPos) > 1.5) {
@@ -778,6 +873,12 @@ async function init() {
       await discordSdk.ready();
       if (discordSdk.channelId) {
         channelId = discordSdk.channelId;
+      }
+      // Permitir rotar libremente en Discord móvil (1 = UNLOCKED)
+      try {
+        await discordSdk.commands.setOrientationLockState?.({ lock_state: 1 });
+      } catch (_orientErr) {
+        // Ignorar en escritorio o clientes sin soporte
       }
       try {
         const { code } = await discordSdk.commands.authorize({
@@ -1103,35 +1204,111 @@ playBtn.addEventListener("click", () => togglePlayPause(false));
 back10Btn.addEventListener("click", () => seekBy(-10));
 fwd10Btn.addEventListener("click", () => seekBy(10));
 
-video.addEventListener("click", () => {
-  if (!settingsPopover.classList.contains("hidden")) {
-    toggleSettingsPopover(false);
-    return;
-  }
-  togglePlayPause(true);
+touchPlayBtn.addEventListener("click", (event) => {
+  event.stopPropagation();
+  togglePlayPause(false);
+});
+touchBack10Btn.addEventListener("click", (event) => {
+  event.stopPropagation();
+  seekBy(-10);
+});
+touchFwd10Btn.addEventListener("click", (event) => {
+  event.stopPropagation();
+  seekBy(10);
 });
 
-video.addEventListener("dblclick", () => {
-  if (currentState && currentState.media) {
-    toggleFullscreen();
-  }
-});
+if (isTouchDevice) {
+  video.addEventListener("click", (event) => {
+    if (!settingsPopover.classList.contains("hidden")) {
+      toggleSettingsPopover(false);
+      return;
+    }
+    const now = Date.now();
+    const rect = video.getBoundingClientRect();
+    const ratioX = rect.width > 0 ? (event.clientX - rect.left) / rect.width : 0.5;
+
+    if (now - lastVideoTapAt < 260) {
+      clearTimeout(singleTapTimer);
+      lastVideoTapAt = 0;
+      if (ratioX < 0.35) {
+        seekBy(-10);
+        showToast("-10s", 1100);
+      } else if (ratioX > 0.65) {
+        seekBy(10);
+        showToast("+10s", 1100);
+      } else if (currentState && currentState.media) {
+        setZenMode(!isZenMode);
+      }
+      return;
+    }
+
+    lastVideoTapAt = now;
+    singleTapTimer = setTimeout(() => {
+      if (appShell.classList.contains("hud-idle")) {
+        clearHudIdle();
+        scheduleHudIdle();
+      } else if (isZenMode || (currentState && currentState.playing)) {
+        clearTimeout(hudIdleTimer);
+        appShell.classList.add("hud-idle");
+      }
+    }, 260);
+  });
+} else {
+  video.addEventListener("click", () => {
+    if (!settingsPopover.classList.contains("hidden")) {
+      toggleSettingsPopover(false);
+      return;
+    }
+    togglePlayPause(true);
+  });
+
+  video.addEventListener("dblclick", () => {
+    if (currentState && currentState.media) {
+      toggleFullscreen();
+    }
+  });
+}
 
 nextEpBtn.addEventListener("click", () => {
   if (!currentState || !currentState.next_episode) return;
   sendAction({ type: "next_episode" });
 });
 
-upNextPlayBtn.addEventListener("click", () => {
+skipMarkerBtn.addEventListener("click", (event) => {
+  event.stopPropagation();
+  if (!currentState || !currentState.media || !activeMarkerAction) return;
+  if (!canControl()) {
+    showToast("El control está bloqueado por el host.");
+    return;
+  }
+  if (activeMarkerAction.type === "next_episode") {
+    sendAction({ type: "next_episode" });
+  } else if (activeMarkerAction.type === "seek") {
+    updateScrubberVisuals(activeMarkerAction.targetSec);
+    sendAction({ type: "seek", position_sec: activeMarkerAction.targetSec });
+    if (activeMarkerAction.toast) {
+      showToast(activeMarkerAction.toast);
+    }
+  }
+});
+
+upNextPlayBtn.addEventListener("click", (event) => {
+  event.stopPropagation();
   if (!currentState || !currentState.next_episode) return;
+  if (!canControl()) {
+    showToast("El control está bloqueado por el host.");
+    return;
+  }
   sendAction({ type: "next_episode" });
 });
 
-upNextDismissBtn.addEventListener("click", () => {
+upNextDismissBtn.addEventListener("click", (event) => {
+  event.stopPropagation();
   if (currentState && currentState.next_episode) {
     dismissedUpNextKey = String(currentState.next_episode.rating_key);
   }
   upNextCard.classList.add("hidden");
+  updateSkipMarkerButton(false);
 });
 
 seekBar.addEventListener("input", () => {
@@ -1144,19 +1321,28 @@ seekBar.addEventListener("change", () => {
   sendAction({ type: "seek", position_sec: Number(seekBar.value) });
 });
 
-seekWrap.addEventListener("mousemove", (event) => {
+function showSeekTooltipAt(clientX) {
   const dur = Number((currentState && currentState.media && currentState.media.duration_sec) || video.duration || 0);
   if (dur <= 0) return;
   const rect = seekWrap.getBoundingClientRect();
-  const ratio = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+  const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width));
   seekTooltip.textContent = fmtTime(ratio * dur);
   seekTooltip.style.left = `${ratio * 100}%`;
   seekTooltip.classList.remove("hidden");
-});
+}
 
-seekWrap.addEventListener("mouseleave", () => {
-  seekTooltip.classList.add("hidden");
-});
+seekWrap.addEventListener("mousemove", (event) => showSeekTooltipAt(event.clientX));
+seekWrap.addEventListener("mouseleave", () => seekTooltip.classList.add("hidden"));
+seekWrap.addEventListener(
+  "touchmove",
+  (event) => {
+    if (event.touches && event.touches[0]) {
+      showSeekTooltipAt(event.touches[0].clientX);
+    }
+  },
+  { passive: true }
+);
+seekWrap.addEventListener("touchend", () => seekTooltip.classList.add("hidden"), { passive: true });
 
 lockBtn.addEventListener("click", () => sendAction({ type: "toggle_lock" }));
 
@@ -1184,7 +1370,8 @@ video.addEventListener("timeupdate", () => {
     updateScrubberVisuals(video.currentTime || 0);
   }
   updateBufferedBar();
-  updateUpNextCard();
+  const upNextVisible = updateUpNextCard();
+  updateSkipMarkerButton(upNextVisible);
 });
 
 video.addEventListener("progress", updateBufferedBar);

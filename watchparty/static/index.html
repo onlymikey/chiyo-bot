@@ -2,9 +2,9 @@
 <html lang="es">
 <head>
   <meta charset="utf-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, viewport-fit=cover" />
   <title>Chiyo-Chan Watch Party — La Pingüina</title>
-  <link rel="stylesheet" href="/static/styles.css?v=3" />
+  <link rel="stylesheet" href="/static/styles.css?v=5" />
   <script src="/static/vendor/hls.min.js"></script>
 </head>
 <body>
@@ -12,7 +12,7 @@
     <div id="stage-backdrop" class="stage-backdrop" aria-hidden="true"></div>
 
     <main id="stage" class="stage">
-      <video id="video" playsinline></video>
+      <video id="video" playsinline webkit-playsinline></video>
 
       <div id="center-pulse" class="center-pulse" aria-hidden="true"></div>
 
@@ -39,18 +39,6 @@
             <span>Explorar catálogo</span>
           </button>
           <p id="conn-state" class="muted small">Conectando...</p>
-        </div>
-      </div>
-
-      <div id="up-next-card" class="up-next-card hidden" aria-live="polite">
-        <img id="up-next-thumb" class="up-next-thumb" alt="" />
-        <div class="up-next-info">
-          <div id="up-next-label" class="up-next-label">Siguiente capítulo</div>
-          <div id="up-next-title" class="up-next-title">—</div>
-          <div class="up-next-actions">
-            <button id="up-next-play-btn" class="up-next-play">Reproducir ahora</button>
-            <button id="up-next-dismiss-btn" class="up-next-dismiss" title="Ocultar">Ocultar</button>
-          </div>
         </div>
       </div>
 
@@ -170,6 +158,44 @@
         </div>
       </div>
     </footer>
+
+    <div id="touch-center-controls" class="touch-center-controls hidden" aria-label="Controles rápidos">
+      <button id="touch-back10-btn" class="touch-circle-btn" type="button" aria-label="Retroceder 10 segundos">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M11 17l-5-5 5-5"></path>
+          <path d="M18 17l-5-5 5-5"></path>
+        </svg>
+        <span>10</span>
+      </button>
+      <button id="touch-play-btn" class="touch-circle-btn touch-play-btn" type="button" aria-label="Reproducir o pausar"></button>
+      <button id="touch-fwd10-btn" class="touch-circle-btn" type="button" aria-label="Adelantar 10 segundos">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M13 17l5-5-5-5"></path>
+          <path d="M6 17l5-5-5-5"></path>
+        </svg>
+        <span>10</span>
+      </button>
+    </div>
+
+    <button id="skip-marker-btn" class="skip-marker-btn hidden" type="button">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <polygon points="5 4 15 12 5 20 5 4" fill="currentColor" stroke="none"></polygon>
+        <line x1="19" y1="5" x2="19" y2="19"></line>
+      </svg>
+      <span id="skip-marker-label">Saltar intro</span>
+    </button>
+
+    <div id="up-next-card" class="up-next-card hidden" aria-live="polite">
+      <img id="up-next-thumb" class="up-next-thumb" alt="" />
+      <div class="up-next-info">
+        <div id="up-next-label" class="up-next-label">Siguiente capítulo</div>
+        <div id="up-next-title" class="up-next-title">—</div>
+        <div class="up-next-actions">
+          <button id="up-next-play-btn" class="up-next-play" type="button">Reproducir ahora</button>
+          <button id="up-next-dismiss-btn" class="up-next-dismiss" type="button" title="Ocultar">Ocultar</button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <div id="catalog-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="catalog-title">
@@ -215,6 +241,6 @@
     </div>
   </div>
 
-  <script type="module" src="/static/app.js?v=3"></script>
+  <script type="module" src="/static/app.js?v=5"></script>
 </body>
 </html>

@@ -25,6 +25,38 @@ UPCOMING_MODULES: tuple[tuple[str, str, str], ...] = (
 CHIYO_COLOR = discord.Color.from_rgb(244, 162, 97)
 
 
+def _add_chunked_fields(
+    embed: discord.Embed,
+    name: str,
+    lines: list[str],
+    max_len: int = 1000,
+) -> None:
+    """Divide listas largas en múltiples fields <= 1024 caracteres (límite de Discord)."""
+    if not lines:
+        return
+    chunks: list[str] = []
+    current: list[str] = []
+    current_len = 0
+    for raw_line in lines:
+        line = raw_line if len(raw_line) <= max_len else f"{raw_line[: max_len - 1]}…"
+        added = len(line) + (1 if current else 0)
+        if current and current_len + added > max_len:
+            chunks.append("\n".join(current))
+            current = [line]
+            current_len = len(line)
+        else:
+            current.append(line)
+            current_len += added
+    if current:
+        chunks.append("\n".join(current))
+
+    for idx, chunk in enumerate(chunks):
+        if len(embed.fields) >= 25:
+            break
+        field_name = name if idx == 0 else f"{name} (cont.)"
+        embed.add_field(name=field_name[:256], value=chunk[:1024], inline=False)
+
+
 def _build_overview_embed(modules: dict[str, dict[str, Any]]) -> discord.Embed:
     embed = discord.Embed(
         title="🐧 Ayuda de Chiyo-Chan — La Pingüina",
@@ -41,11 +73,7 @@ def _build_overview_embed(modules: dict[str, dict[str, Any]]) -> discord.Embed:
             f"{meta.get('emoji', '📦')} **{meta['title']}** (`{meta['key']}`) — {meta['description']}"
             for meta in modules.values()
         ]
-        embed.add_field(
-            name="Módulos activos",
-            value="\n".join(active_lines),
-            inline=False,
-        )
+        _add_chunked_fields(embed, "Módulos activos", active_lines)
 
     pending_modules = [
         f"• {name}: {desc}"
@@ -53,11 +81,7 @@ def _build_overview_embed(modules: dict[str, dict[str, Any]]) -> discord.Embed:
         if key not in modules
     ]
     if pending_modules:
-        embed.add_field(
-            name="Próximamente (Fase 1)",
-            value="\n".join(pending_modules),
-            inline=False,
-        )
+        _add_chunked_fields(embed, "Próximamente (Fase 1)", pending_modules)
 
     embed.set_footer(
         text=(
@@ -71,14 +95,14 @@ def _build_overview_embed(modules: dict[str, dict[str, Any]]) -> discord.Embed:
 def _build_module_embed(meta: dict[str, Any]) -> discord.Embed:
     emoji = meta.get("emoji", "📦")
     embed = discord.Embed(
-        title=f"{emoji} {meta['title']}",
-        description=meta.get("description", ""),
+        title=f"{emoji} {meta['title']}"[:256],
+        description=str(meta.get("description", ""))[:4096],
         color=CHIYO_COLOR,
     )
 
     cmds: list[dict[str, Any]] = meta.get("commands", [])
     if cmds:
-        for cmd in cmds:
+        for cmd in cmds[:25]:
             admin_badge = " `[Admin]`" if cmd.get("admin") else ""
             usage = cmd.get("usage", cmd["name"])
             desc = cmd.get("description", "")
@@ -87,8 +111,8 @@ def _build_module_embed(meta: dict[str, Any]) -> discord.Embed:
             if example:
                 value = f"{desc}\nEjemplo: `{example}`"
             embed.add_field(
-                name=f"`{usage}`{admin_badge}",
-                value=value or "Sin descripción.",
+                name=f"`{usage}`{admin_badge}"[:256],
+                value=(value or "Sin descripción.")[:1024],
                 inline=False,
             )
     else:

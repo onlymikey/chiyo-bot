@@ -17,7 +17,12 @@ PLEX_AUTH_APP_URL = "https://app.plex.tv/auth#"
 PLEX_PRODUCT = "Chiyo-Chan Watch Party"
 
 QUALITY_PRESETS: dict[str, dict[str, str]] = {
-    "auto": {"label": "Auto"},
+    "auto": {
+        "label": "Auto (máx. 1080p)",
+        "maxVideoBitrate": "8000",
+        "videoResolution": "1920x1080",
+        "videoQuality": "100",
+    },
     "1080p": {
         "label": "1080p (8 Mbps)",
         "maxVideoBitrate": "8000",
@@ -101,6 +106,34 @@ def extract_media_streams(
     return part_id, audio_streams, subtitle_streams
 
 
+def extract_markers(raw: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extrae marcadores de intro y créditos/outro reportados por Plex."""
+    markers_raw = raw.get("Marker") or []
+    if not isinstance(markers_raw, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for m in markers_raw:
+        if not isinstance(m, dict):
+            continue
+        mtype = str(m.get("type") or "").strip().lower()
+        if mtype not in ("intro", "credits"):
+            continue
+        start_ms = _safe_int(m.get("startTimeOffset"), -1)
+        end_ms = _safe_int(m.get("endTimeOffset"), -1)
+        if start_ms < 0 or end_ms <= start_ms:
+            continue
+        result.append(
+            {
+                "type": mtype,
+                "start_sec": round(start_ms / 1000.0, 2),
+                "end_sec": round(end_ms / 1000.0, 2),
+                "final": bool(m.get("final", False)),
+            }
+        )
+    result.sort(key=lambda item: item["start_sec"])
+    return result
+
+
 def normalize_plex_item(raw: dict[str, Any]) -> dict[str, Any]:
     """Normaliza una película o episodio de Plex a un esquema uniforme."""
     item_type = str(raw.get("type") or "movie").strip().lower()
@@ -125,6 +158,10 @@ def normalize_plex_item(raw: dict[str, Any]) -> dict[str, Any]:
     rating = round(_safe_float(rating_val), 1) if rating_val is not None else None
 
     part_id, audio_streams, subtitle_streams = extract_media_streams(raw)
+    media_list = raw.get("Media") or []
+    media0 = media_list[0] if isinstance(media_list, list) and media_list and isinstance(media_list[0], dict) else {}
+    video_height = _safe_int(media0.get("height")) or None
+    markers = extract_markers(raw)
 
     season_num = _safe_int(parent_idx, -1) if parent_idx is not None else None
     if season_num is not None and season_num < 0:
@@ -150,6 +187,8 @@ def normalize_plex_item(raw: dict[str, Any]) -> dict[str, Any]:
         "season_num": season_num,
         "episode_num": episode_num,
         "leaf_count": _safe_int(raw.get("leafCount")) or None,
+        "video_height": video_height,
+        "markers": markers,
         "part_id": part_id,
         "audio_streams": audio_streams,
         "subtitle_streams": subtitle_streams,
@@ -169,11 +208,13 @@ def build_transcode_params(
     client_id: str,
     burn_subtitles: bool = False,
     quality: str = "auto",
+    source_height: int | None = None,
 ) -> dict[str, str]:
-    """Parámetros compartidos entre /decision y /start.m3u8 (clave para streaming remoto HLS)."""
+    """Parámetros compartidos entre /decision y /start.m3u8 (tope estricto de 1080p)."""
     preset_key = normalize_quality(quality)
     preset = QUALITY_PRESETS[preset_key]
-    params = {
+    force_transcode = preset_key != "auto" or (source_height is not None and source_height > 1080)
+    return {
         "hasMDE": "1",
         "path": f"/library/metadata/{rating_key}",
         "mediaIndex": "0",
@@ -181,13 +222,16 @@ def build_transcode_params(
         "protocol": "hls",
         "fastSeek": "1",
         "directPlay": "0",
-        "directStream": "1" if preset_key == "auto" else "0",
+        "directStream": "0" if force_transcode else "1",
         "directStreamAudio": "1",
         "subtitleSize": "100",
         "audioBoost": "100",
         "location": "wan",
         "subtitles": "burn" if burn_subtitles else "none",
         "autoAdjustQuality": "1" if preset_key == "auto" else "0",
+        "videoQuality": preset["videoQuality"],
+        "maxVideoBitrate": preset["maxVideoBitrate"],
+        "videoResolution": preset["videoResolution"],
         "session": session_id,
         "X-Plex-Session-Identifier": session_id,
         "X-Plex-Client-Identifier": client_id,
@@ -196,11 +240,6 @@ def build_transcode_params(
         "X-Plex-Device": "Browser",
         "X-Plex-Token": plex_token,
     }
-    if preset_key != "auto":
-        params["videoQuality"] = preset["videoQuality"]
-        params["maxVideoBitrate"] = preset["maxVideoBitrate"]
-        params["videoResolution"] = preset["videoResolution"]
-    return params
 
 
 def build_hls_relative_url(
@@ -211,6 +250,7 @@ def build_hls_relative_url(
     client_id: str,
     burn_subtitles: bool = False,
     quality: str = "auto",
+    source_height: int | None = None,
 ) -> str:
     """Construye la ruta relativa HLS del transcoder universal de Plex."""
     params = build_transcode_params(
@@ -220,6 +260,7 @@ def build_hls_relative_url(
         client_id=client_id,
         burn_subtitles=burn_subtitles,
         quality=quality,
+        source_height=source_height,
     )
     return f"/video/:/transcode/universal/start.m3u8?{urlencode(params)}"
 
@@ -483,6 +524,7 @@ class PlexClient:
         client_id: str,
         burn_subtitles: bool = False,
         quality: str = "auto",
+        source_height: int | None = None,
     ) -> bool:
         """Llama a /video/:/transcode/universal/decision antes de start.m3u8 (mejor estabilidad remota)."""
         self._require_configured()
@@ -493,6 +535,7 @@ class PlexClient:
             client_id=client_id,
             burn_subtitles=burn_subtitles,
             quality=quality,
+            source_height=source_height,
         )
         client = self._get_client()
         resp = await client.get("/video/:/transcode/universal/decision", params=params)
@@ -617,7 +660,10 @@ class PlexClient:
     async def get_metadata(self, rating_key: str) -> dict[str, Any]:
         self._require_configured()
         client = self._get_client()
-        resp = await client.get(f"/library/metadata/{rating_key}")
+        resp = await client.get(
+            f"/library/metadata/{rating_key}",
+            params={"includeMarkers": "1"},
+        )
         resp.raise_for_status()
         data = resp.json()
         items = ((data.get("MediaContainer") or {}).get("Metadata")) or []

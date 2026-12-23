@@ -162,6 +162,7 @@ class WatchPartyRoom:
                 session_id=self.playback_session_id,
                 client_id=plex_client_id or f"chiyo-wp-{self.channel_id}",
                 burn_subtitles=burn_subs,
+                source_height=self.media.get("video_height"),
             )
 
         return {
