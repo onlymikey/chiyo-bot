@@ -155,6 +155,15 @@ class Database:
         )
         await conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS lab_alerts_config (
+                guild_id INTEGER PRIMARY KEY,
+                alert_channel_id INTEGER,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        await conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS birthdays (
                 guild_id INTEGER NOT NULL,
                 user_id INTEGER NOT NULL,
@@ -873,6 +882,55 @@ class Database:
             "panel_channel_id": new_panel_ch,
             "panel_message_id": new_panel_msg,
         }
+
+    # ------------------------------------------------------------------
+    # Helpers de Alertas Públicas de The Lab (lab_alerts_config)
+    # ------------------------------------------------------------------
+
+    async def get_lab_alerts_config(self, guild_id: int) -> dict[str, int | None]:
+        row = await self.fetchone(
+            """
+            SELECT alert_channel_id
+            FROM lab_alerts_config
+            WHERE guild_id = ?
+            """,
+            (guild_id,),
+        )
+        if row is None:
+            return {"alert_channel_id": None}
+        return {
+            "alert_channel_id": int(row["alert_channel_id"]) if row["alert_channel_id"] is not None else None,
+        }
+
+    async def update_lab_alerts_config(
+        self,
+        guild_id: int,
+        *,
+        updated_at: str,
+        alert_channel_id: int | None,
+    ) -> dict[str, int | None]:
+        await self.execute(
+            """
+            INSERT INTO lab_alerts_config (guild_id, alert_channel_id, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(guild_id) DO UPDATE SET
+                alert_channel_id = excluded.alert_channel_id,
+                updated_at = excluded.updated_at
+            """,
+            (guild_id, alert_channel_id, updated_at),
+        )
+        return {"alert_channel_id": alert_channel_id}
+
+    async def list_lab_alerts_configs(self) -> list[dict[str, Any]]:
+        rows = await self.fetchall(
+            """
+            SELECT guild_id, alert_channel_id, updated_at
+            FROM lab_alerts_config
+            WHERE alert_channel_id IS NOT NULL
+            ORDER BY guild_id ASC
+            """
+        )
+        return [dict(r) for r in rows]
 
     # ------------------------------------------------------------------
     # Helpers de Calendario, Cumpleaños y Aniversario (Módulos 10 y 11)

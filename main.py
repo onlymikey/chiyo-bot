@@ -11,6 +11,7 @@ from discord.ext import commands
 
 from config import settings
 from utils.db import Database
+from utils.lab_health import LabHealthClient
 from utils.llm_client import LLMClient
 
 PRIMARY_COGS: tuple[str, ...] = (
@@ -21,6 +22,7 @@ PRIMARY_COGS: tuple[str, ...] = (
     "cogs.games",
     "cogs.leaderboard",
     "cogs.server_monitor",
+    "cogs.lab_alerts",
     "cogs.calendar_events",
     "cogs.music_roast",
     "cogs.cine",
@@ -64,6 +66,7 @@ class ChiyoBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents, help_command=None)
         self.settings = settings
         self.db = Database(settings.db_path)
+        self.lab_health = LabHealthClient(settings.lab_health_url)
         self.llm = LLMClient(
             base_url=settings.llm_base_url,
             api_key=settings.llm_api_key,
@@ -250,6 +253,7 @@ class ChiyoBot(commands.Bot):
             await wavelink.Pool.close()
         except Exception:
             pass
+        await self.lab_health.close()
         await self.llm.close()
         await self.db.close()
         await super().close()

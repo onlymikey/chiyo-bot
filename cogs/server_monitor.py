@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import time
 from typing import Any
 
 import discord
@@ -24,6 +25,9 @@ ONLINE_COLOR = discord.Color.from_rgb(46, 204, 113)
 OFFLINE_COLOR = discord.Color.from_rgb(231, 76, 60)
 PANEL_COLOR = discord.Color.from_rgb(52, 152, 219)
 OFFLINE_DEBOUNCE_THRESHOLD = 2
+STARTUP_GRACE_SECONDS = 60.0
+RECONNECT_MIN_DISCONNECT_SECONDS = 15.0
+MASS_FLAP_WINDOW_SECONDS = 300.0
 
 
 def _is_admin_member(member: discord.Member) -> bool:
@@ -192,6 +196,64 @@ class ServerMonitorCog(commands.Cog):
         self._snapshots: dict[int, ServerSnapshot] = {}
         self._fail_streaks: dict[int, int] = {}
         self._initialized_ids: set[int] = set()
+        self._power_outage_active: bool = False
+        self._suppress_alerts_until: float = time.monotonic() + STARTUP_GRACE_SECONDS
+        self._disconnected_at: float | None = None
+        self._all_dropped_recently: dict[int, float] = {}
+
+    @commands.Cog.listener()
+    async def on_disconnect(self) -> None:
+        if self._disconnected_at is None:
+            self._disconnected_at = time.monotonic()
+
+    @commands.Cog.listener()
+    async def on_resumed(self) -> None:
+        if self._disconnected_at is None:
+            return
+        downtime = time.monotonic() - self._disconnected_at
+        self._disconnected_at = None
+        if downtime >= RECONNECT_MIN_DISCONNECT_SECONDS:
+            now = time.monotonic()
+            self._suppress_alerts_until = max(
+                self._suppress_alerts_until,
+                now + settings.lab_power_grace_seconds,
+            )
+            logger.info(
+                "Reconexión tras corte de red (%.0fs); suprimiendo alertas de servidores por %ds.",
+                downtime,
+                settings.lab_power_grace_seconds,
+            )
+
+    async def _update_outage_suppression(self) -> bool:
+        now = time.monotonic()
+        lab_health = getattr(self.bot, "lab_health", None)
+        if lab_health is not None:
+            status = await lab_health.fetch()
+            if status is not None:
+                in_outage = status.on_battery or not status.media_ready
+                if in_outage:
+                    if not self._power_outage_active:
+                        logger.info(
+                            "Corte de energía o almacenamiento detectado (on_battery=%s, media_ready=%s); suprimiendo alertas de servidores.",
+                            status.on_battery,
+                            status.media_ready,
+                        )
+                    self._power_outage_active = True
+                    self._suppress_alerts_until = max(
+                        self._suppress_alerts_until,
+                        now + settings.lab_power_grace_seconds,
+                    )
+                elif self._power_outage_active:
+                    self._power_outage_active = False
+                    self._suppress_alerts_until = max(
+                        self._suppress_alerts_until,
+                        now + settings.lab_power_grace_seconds,
+                    )
+                    logger.info(
+                        "Energía/almacenamiento restaurado; manteniendo gracia de %ds para evitar falsos positivos.",
+                        settings.lab_power_grace_seconds,
+                    )
+        return self._power_outage_active or now < self._suppress_alerts_until
 
     async def cog_load(self) -> None:
         if not self._poll_loop.is_running():
@@ -323,7 +385,12 @@ class ServerMonitorCog(commands.Cog):
             return_exceptions=False,
         )
 
+        outage_suppressed = await self._update_outage_suppression()
+        now = time.monotonic()
+
         by_guild: dict[int, list[dict[str, Any]]] = {}
+        pending_events_by_guild: dict[int, list[tuple[dict[str, Any], dict[str, Any], ServerSnapshot]]] = {}
+
         for srv, raw_snap in results:
             sid = int(srv["id"])
             guild_id = int(srv["guild_id"])
@@ -332,6 +399,12 @@ class ServerMonitorCog(commands.Cog):
             # Primera lectura tras arrancar: sembrar estado sin spamear alertas.
             if sid not in self._initialized_ids:
                 self._initialized_ids.add(sid)
+                self._snapshots[sid] = raw_snap
+                self._fail_streaks[sid] = 0 if raw_snap.online else OFFLINE_DEBOUNCE_THRESHOLD
+                continue
+
+            # Durante corte de luz, recuperación o gracia de reconexión: actualizar estado y panel en silencio.
+            if outage_suppressed:
                 self._snapshots[sid] = raw_snap
                 self._fail_streaks[sid] = 0 if raw_snap.online else OFFLINE_DEBOUNCE_THRESHOLD
                 continue
@@ -351,16 +424,47 @@ class ServerMonitorCog(commands.Cog):
             self._snapshots[sid] = effective
             diff = diff_snapshots(prev, effective)
             if diff["state_changed"] or diff["joined"] or diff["left"]:
-                guild = self.bot.get_guild(guild_id)
-                if guild is not None:
-                    cfg = await db.get_server_monitor_config(guild_id)
-                    await self._send_alerts(guild, cfg.get("alert_channel_id"), srv, diff, effective)
+                pending_events_by_guild.setdefault(guild_id, []).append((srv, diff, effective))
 
         for guild_id, guild_servers in by_guild.items():
             guild = self.bot.get_guild(guild_id)
             if guild is None:
                 continue
             cfg = await db.get_server_monitor_config(guild_id)
+
+            events = pending_events_by_guild.get(guild_id, [])
+            if events:
+                offline_flips = [e for e in events if e[1]["state_changed"] == "offline"]
+                online_flips = [e for e in events if e[1]["state_changed"] == "online"]
+                multi_guild = len(guild_servers) >= 2
+
+                suppress_mass_offline = multi_guild and len(offline_flips) >= 2
+                if suppress_mass_offline:
+                    self._all_dropped_recently[guild_id] = now
+                    logger.info(
+                        "Caída simultánea de %d servidores en guild %s; suprimiendo alertas individuales.",
+                        len(offline_flips),
+                        guild_id,
+                    )
+
+                recent_mass_drop = (
+                    now - self._all_dropped_recently.get(guild_id, 0.0)
+                ) < MASS_FLAP_WINDOW_SECONDS
+                suppress_mass_online = multi_guild and (len(online_flips) >= 2 or (recent_mass_drop and len(online_flips) >= 1))
+                if suppress_mass_online:
+                    logger.info(
+                        "Regreso simultáneo/post-corte de %d servidor(es) en guild %s; suprimiendo alertas individuales.",
+                        len(online_flips),
+                        guild_id,
+                    )
+
+                for srv, diff, effective in events:
+                    if diff["state_changed"] == "offline" and suppress_mass_offline:
+                        continue
+                    if diff["state_changed"] == "online" and suppress_mass_online:
+                        continue
+                    await self._send_alerts(guild, cfg.get("alert_channel_id"), srv, diff, effective)
+
             await self._update_guild_panel(guild, guild_servers, cfg)
 
     @_poll_loop.before_loop

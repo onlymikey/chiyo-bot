@@ -55,6 +55,9 @@ class Settings:
     server_query_timeout_seconds: float
     calendar_daily_hour: int
     calendar_daily_minute: int
+    lab_health_url: str
+    lab_alerts_interval_seconds: int
+    lab_power_grace_seconds: int
     lastfm_api_key: str
     lichess_api_token: str
     watchparty_internal_url: str
@@ -124,6 +127,15 @@ class Settings:
             ),
             calendar_daily_minute=max(
                 0, min(59, int(os.getenv("CALENDAR_DAILY_MINUTE", "0").strip()))
+            ),
+            lab_health_url=os.getenv(
+                "LAB_HEALTH_URL", "http://host.docker.internal:3005"
+            ).strip(),
+            lab_alerts_interval_seconds=max(
+                15, min(300, int(os.getenv("LAB_ALERTS_INTERVAL_SECONDS", "30").strip()))
+            ),
+            lab_power_grace_seconds=max(
+                30, min(900, int(os.getenv("LAB_POWER_GRACE_SECONDS", "180").strip()))
             ),
             lastfm_api_key=os.getenv("LASTFM_API_KEY", "").strip(),
             lichess_api_token=os.getenv("LICHESS_API_TOKEN", "").strip(),

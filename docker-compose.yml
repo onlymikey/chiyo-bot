@@ -42,6 +42,8 @@ services:
       - lavalink
     env_file:
       - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     environment:
       - BOT_ROLE=primary
       - TZ=${TIMEZONE:-America/Mexico_City}
@@ -51,6 +53,8 @@ services:
       - LAVALINK_HOST=lavalink
       - LAVALINK_PORT=2333
       - LAVALINK_PASSWORD=${LAVALINK_PASSWORD:-chiyo_internal_lavalink_pass}
+      - LAB_HEALTH_URL=${LAB_HEALTH_URL:-http://host.docker.internal:3005}
+      - LAB_POWER_GRACE_SECONDS=${LAB_POWER_GRACE_SECONDS:-180}
     volumes:
       - ./data:/app/data
       - ./data/tts_cache:/data/tts_cache
