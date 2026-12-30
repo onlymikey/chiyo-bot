@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import asyncio
 import logging
 from datetime import date
 from typing import Any
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -32,6 +34,23 @@ ANNIVERSARY_COLOR = discord.Color.from_rgb(155, 89, 182)
 def _is_admin_member(member: discord.Member) -> bool:
     perms = member.guild_permissions
     return perms.administrator or perms.manage_guild
+
+
+def _missing_channel_perms(
+    channel: discord.abc.GuildChannel,
+    me: discord.Member | None,
+) -> list[str]:
+    if me is None or not hasattr(channel, "permissions_for"):
+        return []
+    perms = channel.permissions_for(me)
+    missing: list[str] = []
+    if not perms.view_channel:
+        missing.append("Ver canal")
+    if not perms.send_messages:
+        missing.append("Enviar mensajes")
+    if not perms.embed_links:
+        missing.append("Insertar enlaces")
+    return missing
 
 
 def _events_for_date(guild: discord.Guild, target: date) -> list[discord.ScheduledEvent]:
@@ -121,9 +140,9 @@ class CalendarEventsCog(commands.Cog):
             },
             {
                 "name": "/calendario probar",
-                "usage": "/calendario probar",
-                "description": "Vista previa efímera del anuncio diario de hoy.",
-                "example": "/calendario probar",
+                "usage": "/calendario probar [publicar]",
+                "description": "Vista previa efímera o envío real de prueba al canal configurado.",
+                "example": "/calendario probar publicar:True",
                 "admin": True,
             },
         ],
@@ -140,6 +159,7 @@ class CalendarEventsCog(commands.Cog):
 
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
+        self._perm_warned_dates: set[tuple[int, str]] = set()
 
     async def cog_load(self) -> None:
         if not self._daily_check.is_running():
@@ -263,40 +283,98 @@ class CalendarEventsCog(commands.Cog):
                 continue
 
             guild = self.bot.get_guild(guild_id)
-            channel = guild.get_channel(int(cfg["announce_channel_id"])) if guild else None
+            ch_id = int(cfg["announce_channel_id"])
+            channel = guild.get_channel(ch_id) if guild else None
             if guild is None or channel is None or not hasattr(channel, "send"):
                 continue
 
-            # Marcar primero para evitar duplicados ante reinicios o errores parciales.
-            await db.update_calendar_config(
-                guild_id,
-                updated_at=now.isoformat(),
-                last_announced_date=today_iso,
-            )
-
             items, _ = await self._build_daily_embeds(guild, today)
             if not items:
+                await db.update_calendar_config(
+                    guild_id,
+                    updated_at=now.isoformat(),
+                    last_announced_date=today_iso,
+                )
                 logger.info("Calendario diario %s en guild %s: sin anuncios hoy.", today_iso, guild_id)
                 continue
 
+            missing = _missing_channel_perms(channel, guild.me)
+            warn_key = (guild_id, today_iso)
+            if missing:
+                if warn_key not in self._perm_warned_dates:
+                    self._perm_warned_dates.add(warn_key)
+                    logger.error(
+                        "No puedo publicar el anuncio de calendario (%s) en #%s (%s) en guild %s: faltan permisos [%s]. Reintentaré automáticamente cuando se corrijan.",
+                        today_iso,
+                        getattr(channel, "name", ch_id),
+                        ch_id,
+                        guild_id,
+                        ", ".join(missing),
+                    )
+                continue
+
+            sent_count = 0
+            had_perm_error = False
+            had_retryable_error = False
             for content, embed in items:
                 try:
                     if content:
                         await channel.send(content=content, embed=embed)
                     else:
                         await channel.send(embed=embed)
+                    sent_count += 1
+                except discord.Forbidden as exc:
+                    had_perm_error = True
+                    if warn_key not in self._perm_warned_dates:
+                        self._perm_warned_dates.add(warn_key)
+                        logger.error(
+                            "403 sin permisos enviando anuncio de calendario (%s) en #%s (%s) en guild %s: %s",
+                            today_iso,
+                            getattr(channel, "name", ch_id),
+                            ch_id,
+                            guild_id,
+                            exc,
+                        )
                 except discord.HTTPException as exc:
+                    if exc.status >= 500:
+                        had_retryable_error = True
                     logger.warning(
                         "No se pudo enviar anuncio diario de calendario en guild %s: %s",
                         guild_id,
                         exc,
                     )
-            logger.info(
-                "Anuncio diario de calendario (%s) enviado en guild %s (%d embed(s)).",
-                today_iso,
-                guild_id,
-                len(items),
-            )
+                except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
+                    had_retryable_error = True
+                    logger.warning(
+                        "Red no disponible enviando anuncio diario de calendario en guild %s: %s",
+                        guild_id,
+                        exc,
+                    )
+
+            if not had_perm_error and not had_retryable_error and sent_count > 0:
+                self._perm_warned_dates.discard(warn_key)
+                await db.update_calendar_config(
+                    guild_id,
+                    updated_at=now.isoformat(),
+                    last_announced_date=today_iso,
+                )
+                logger.info(
+                    "Anuncio diario de calendario (%s) enviado en #%s (%s) en guild %s (%d/%d embed(s)).",
+                    today_iso,
+                    getattr(channel, "name", ch_id),
+                    ch_id,
+                    guild_id,
+                    sent_count,
+                    len(items),
+                )
+            elif had_perm_error or had_retryable_error:
+                logger.warning(
+                    "Anuncio diario de calendario (%s) en guild %s quedó pendiente para reintento (enviados=%d/%d).",
+                    today_iso,
+                    guild_id,
+                    sent_count,
+                    len(items),
+                )
 
     @_daily_check.before_loop
     async def _before_daily_check(self) -> None:
@@ -592,11 +670,27 @@ class CalendarEventsCog(commands.Cog):
             await interaction.response.send_message("⚠️ Indica un canal de texto válido.", ephemeral=True)
             return
 
-        await db.update_calendar_config(
-            interaction.guild.id,
-            updated_at=settings.now().isoformat(),
-            announce_channel_id=target.id,
-        )
+        current_cfg = await db.get_calendar_config(interaction.guild.id)
+        today_iso = settings.now().date().isoformat()
+        update_kwargs: dict[str, Any] = {
+            "updated_at": settings.now().isoformat(),
+            "announce_channel_id": target.id,
+        }
+        if current_cfg.get("announce_channel_id") != target.id and current_cfg.get("last_announced_date") == today_iso:
+            update_kwargs["last_announced_date"] = None
+        await db.update_calendar_config(interaction.guild.id, **update_kwargs)
+
+        missing = _missing_channel_perms(target, interaction.guild.me)
+        if missing:
+            await interaction.response.send_message(
+                (
+                    f"⚠️ Anuncios diarios guardados en {target.mention}, pero me faltan estos permisos allí: "
+                    f"**{', '.join(missing)}**.\n"
+                    "Dámelos en la configuración del canal (o usa otro canal) y probaré con `/calendario probar publicar:True`."
+                )
+            )
+            return
+
         await interaction.response.send_message(
             (
                 f"📅 Anuncios diarios configurados en {target.mention} "
@@ -606,9 +700,16 @@ class CalendarEventsCog(commands.Cog):
 
     @calendario_group.command(
         name="probar",
-        description="Vista previa efímera del anuncio diario de hoy (Admin).",
+        description="Vista previa efímera o envío de prueba al canal de calendario (Admin).",
     )
-    async def cal_preview(self, interaction: discord.Interaction) -> None:
+    @app_commands.describe(
+        publicar="Pon True para enviar un mensaje de prueba real al canal configurado.",
+    )
+    async def cal_preview(
+        self,
+        interaction: discord.Interaction,
+        publicar: bool = False,
+    ) -> None:
         if interaction.guild is None or not isinstance(interaction.user, discord.Member):
             await interaction.response.send_message("⚠️ Solo dentro del servidor.", ephemeral=True)
             return
@@ -621,10 +722,66 @@ class CalendarEventsCog(commands.Cog):
 
         today = settings.now().date()
         items, _ = await self._build_daily_embeds(interaction.guild, today)
+
+        if publicar:
+            cfg = await self.bot.db.get_calendar_config(interaction.guild.id)  # type: ignore[attr-defined]
+            ch_id = cfg.get("announce_channel_id")
+            if ch_id is None:
+                await interaction.response.send_message(
+                    "⚠️ Primero configura un canal con `/calendario canal`.",
+                    ephemeral=True,
+                )
+                return
+            channel = interaction.guild.get_channel(int(ch_id))
+            if channel is None or not hasattr(channel, "send"):
+                await interaction.response.send_message(
+                    "⚠️ No encontré el canal configurado; vuelve a ejecutar `/calendario canal`.",
+                    ephemeral=True,
+                )
+                return
+            missing = _missing_channel_perms(channel, interaction.guild.me)
+            if missing:
+                await interaction.response.send_message(
+                    f"⚠️ No puedo publicar en {channel.mention}: me faltan permisos (**{', '.join(missing)}**).",
+                    ephemeral=True,
+                )
+                return
+
+            payloads = items or [
+                (
+                    None,
+                    discord.Embed(
+                        title="✅ Prueba de anuncios de calendario",
+                        description=(
+                            f"Si ves este mensaje, ya tengo permisos para publicar fechas importantes en {channel.mention}.\n"
+                            f"*(Hoy `{format_date_es(today)}` no hay festivos, cumpleaños ni eventos programados.)*"
+                        ),
+                        color=CALENDAR_COLOR,
+                    ).set_footer(text=f"{settings.timezone_name}"),
+                )
+            ]
+            try:
+                for content, embed in payloads:
+                    if content:
+                        await channel.send(content=content, embed=embed)
+                    else:
+                        await channel.send(embed=embed)
+            except discord.HTTPException as exc:
+                await interaction.response.send_message(
+                    f"⚠️ No pude publicar en {channel.mention}: `{exc}`",
+                    ephemeral=True,
+                )
+                return
+            await interaction.response.send_message(
+                f"✅ Anuncio de prueba enviado correctamente a {channel.mention}.",
+                ephemeral=True,
+            )
+            return
+
         if not items:
             await interaction.response.send_message(
                 f"ℹ️ Hoy (`{format_date_es(today)}`) no hay cumpleaños, aniversario, festivos MX ni eventos programados; "
-                "el bot permanecerá en silencio.",
+                "el bot permanecerá en silencio. *(Usa `publicar:True` para probar permisos en el canal.)*",
                 ephemeral=True,
             )
             return

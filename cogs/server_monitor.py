@@ -5,6 +5,7 @@ import logging
 import time
 from typing import Any
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -330,7 +331,7 @@ class ServerMonitorCog(commands.Cog):
         for embed in embeds:
             try:
                 await channel.send(embed=embed)
-            except discord.HTTPException as exc:
+            except (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
                 logger.warning("No se pudo enviar alerta de servidor en guild %s: %s", guild.id, exc)
 
     async def _update_guild_panel(
@@ -359,7 +360,7 @@ class ServerMonitorCog(commands.Cog):
                 updated_at=settings.now().isoformat(),
                 panel_message_id=None,
             )
-        except discord.HTTPException as exc:
+        except (discord.HTTPException, aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
             logger.warning("No se pudo actualizar panel de servidores en guild %s: %s", guild.id, exc)
 
     async def _poll_single(self, srv: dict[str, Any]) -> tuple[dict[str, Any], ServerSnapshot]:

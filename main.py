@@ -253,6 +253,15 @@ class ChiyoBot(commands.Bot):
             await wavelink.Pool.close()
         except Exception:
             pass
+        if self.settings.is_primary and self.db.is_connected:
+            try:
+                await self.db.set_meta(
+                    key="lab_clean_shutdown",
+                    value="1",
+                    updated_at=self.settings.now().isoformat(),
+                )
+            except Exception:
+                pass
         await self.lab_health.close()
         await self.llm.close()
         await self.db.close()

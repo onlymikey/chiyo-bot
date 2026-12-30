@@ -1,9 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+import json
 import logging
 import time
+from datetime import datetime
 from typing import Any
 
+import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -20,12 +24,124 @@ CRIT_COLOR = discord.Color.from_rgb(224, 93, 68)
 SERVICE_FAIL_THRESHOLD = 3
 MEDIA_DEBOUNCE_THRESHOLD = 2
 RECONNECT_MIN_DISCONNECT_SECONDS = 15.0
+RECONNECT_ALERT_MIN_DISCONNECT_SECONDS = 60.0
 POWER_OUTAGE_SUPPRESS_MEDIA_SECONDS = 300.0
+UNEXPECTED_REBOOT_MIN_GAP_SECONDS = 180.0
+MAX_PENDING_ALERTS = 10
+
+META_PENDING_ALERTS = "lab_pending_alerts"
+META_LAST_HEARTBEAT = "lab_last_heartbeat"
+META_CLEAN_SHUTDOWN = "lab_clean_shutdown"
 
 
 def _is_admin_member(member: discord.Member) -> bool:
     perms = member.guild_permissions
     return perms.administrator or perms.manage_guild
+
+
+def _format_duration_es(seconds: float) -> str:
+    total = max(0, int(round(seconds)))
+    if total < 60:
+        return f"{total}s"
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if hours:
+        parts.append(f"{hours} h")
+    if minutes:
+        parts.append(f"{minutes} min")
+    elif not hours and secs:
+        parts.append(f"{secs} s")
+    return " ".join(parts)
+
+
+def _fmt_hhmm(iso_ts: str | None) -> str:
+    if not iso_ts:
+        return "?"
+    try:
+        dt = datetime.fromisoformat(iso_ts).astimezone(settings.tz)
+        return dt.strftime("%H:%M %Z")
+    except Exception:
+        return "?"
+
+
+def _missing_channel_perms(
+    channel: discord.abc.GuildChannel,
+    me: discord.Member | None,
+) -> list[str]:
+    if me is None or not hasattr(channel, "permissions_for"):
+        return []
+    perms = channel.permissions_for(me)
+    missing: list[str] = []
+    if not perms.view_channel:
+        missing.append("Ver canal")
+    if not perms.send_messages:
+        missing.append("Enviar mensajes")
+    if not perms.embed_links:
+        missing.append("Insertar enlaces")
+    return missing
+
+
+def consolidate_pending_alert(
+    items: list[dict[str, Any]],
+    new_alert: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Consolida pares corte/regreso de energía o media pendientes en un solo aviso claro."""
+    updated = [dict(a) for a in items]
+    kind = str(new_alert.get("kind") or "")
+    started_at = str(new_alert.get("started_at") or "")
+    ended_at = str(new_alert.get("ended_at") or started_at)
+
+    def _elapsed_between(start_iso: str, end_iso: str) -> str:
+        try:
+            s_dt = datetime.fromisoformat(start_iso)
+            e_dt = datetime.fromisoformat(end_iso)
+            return _format_duration_es(max(0.0, (e_dt - s_dt).total_seconds()))
+        except Exception:
+            return "desconocida"
+
+    if kind == "power_restored":
+        for idx in range(len(updated) - 1, -1, -1):
+            if updated[idx].get("kind") == "power_outage":
+                orig_start = str(updated[idx].get("started_at") or started_at)
+                dur = _elapsed_between(orig_start, ended_at)
+                updated[idx] = {
+                    "kind": "power_cycle",
+                    "title": "⚡ Corte de luz en The Lab (resuelto)",
+                    "description": (
+                        f"Se fue la luz aproximadamente a las **{_fmt_hhmm(orig_start)}** "
+                        f"y regresó a las **{_fmt_hhmm(ended_at)}** (duración: **{dur}**).\n"
+                        "Restaurando servicios automáticamente (puede tardar 1–2 minutos)."
+                    ),
+                    "color": OK_COLOR.value,
+                    "started_at": orig_start,
+                    "ended_at": ended_at,
+                    "footer_time": _fmt_hhmm(ended_at),
+                }
+                return updated[-MAX_PENDING_ALERTS:]
+
+    if kind == "media_up":
+        for idx in range(len(updated) - 1, -1, -1):
+            if updated[idx].get("kind") == "media_down":
+                orig_start = str(updated[idx].get("started_at") or started_at)
+                dur = _elapsed_between(orig_start, ended_at)
+                updated[idx] = {
+                    "kind": "media_cycle",
+                    "title": "✅ Servicios de media y archivos restaurados",
+                    "description": (
+                        f"Estuvieron pausados entre **{_fmt_hhmm(orig_start)}** y **{_fmt_hhmm(ended_at)}** "
+                        f"(duración: **{dur}**). Ya puedes usar **Navidrome**, **Jellyfin**, **Immich**, "
+                        "**Nextcloud** y **Tunearr** con normalidad."
+                    ),
+                    "color": OK_COLOR.value,
+                    "started_at": orig_start,
+                    "ended_at": ended_at,
+                    "footer_time": _fmt_hhmm(ended_at),
+                }
+                return updated[-MAX_PENDING_ALERTS:]
+
+    updated.append(dict(new_alert))
+    return updated[-MAX_PENDING_ALERTS:]
 
 
 def _build_public_status_embed(status: LabPublicStatus) -> discord.Embed:
@@ -103,12 +219,15 @@ class LabAlertsCog(commands.Cog):
     def __init__(self, bot: commands.Bot) -> None:
         self.bot = bot
         self._initialized = False
+        self._boot_checked = False
         self._on_battery: bool = False
         self._media_ready: bool = True
         self._media_fail_streak: int = 0
         self._last_power_alert_at: float = 0.0
         self._suppress_services_until: float = 0.0
         self._disconnected_at: float | None = None
+        self._disconnected_at_wall: datetime | None = None
+        self._flush_lock = asyncio.Lock()
         self._service_states: dict[str, bool] = {}
         self._service_names: dict[str, str] = {}
         self._service_fail_streaks: dict[str, int] = {}
@@ -125,29 +244,87 @@ class LabAlertsCog(commands.Cog):
     async def on_disconnect(self) -> None:
         if self._disconnected_at is None:
             self._disconnected_at = time.monotonic()
+            self._disconnected_at_wall = settings.now()
 
     @commands.Cog.listener()
     async def on_resumed(self) -> None:
         if self._disconnected_at is None:
             return
         downtime = time.monotonic() - self._disconnected_at
+        started_wall = self._disconnected_at_wall or settings.now()
         self._disconnected_at = None
+        self._disconnected_at_wall = None
+
+        now = time.monotonic()
         if downtime >= RECONNECT_MIN_DISCONNECT_SECONDS:
             self._suppress_services_until = max(
                 self._suppress_services_until,
-                time.monotonic() + settings.lab_power_grace_seconds,
+                now + settings.lab_power_grace_seconds,
             )
 
-    async def _broadcast_embed(self, embed: discord.Embed) -> int:
+        if (
+            downtime >= RECONNECT_ALERT_MIN_DISCONNECT_SECONDS
+            and not self._on_battery
+            and (now - self._last_power_alert_at) >= POWER_OUTAGE_SUPPRESS_MEDIA_SECONDS
+        ):
+            ended_wall = settings.now()
+            dur = _format_duration_es(downtime)
+            asyncio.create_task(
+                self._enqueue_or_send(
+                    "disconnect_recovered",
+                    "🌐 Conexión de The Lab restablecida",
+                    (
+                        f"El servidor perdió conexión con Discord entre "
+                        f"**{started_wall.strftime('%H:%M %Z')}** y **{ended_wall.strftime('%H:%M %Z')}** "
+                        f"(duración: **{dur}**)."
+                    ),
+                    WARN_COLOR.value,
+                    started_at=started_wall.isoformat(),
+                    ended_at=ended_wall.isoformat(),
+                )
+            )
+        else:
+            asyncio.create_task(self._flush_pending_alerts())
+
+    async def _load_pending_alerts(self) -> list[dict[str, Any]]:
         db = getattr(self.bot, "db", None)
         if db is None or not db.is_connected:
-            return 0
+            return []
+        raw = await db.get_meta(META_PENDING_ALERTS)
+        if not raw:
+            return []
+        try:
+            data = json.loads(raw)
+            return [x for x in data if isinstance(x, dict)] if isinstance(data, list) else []
+        except Exception:
+            return []
+
+    async def _save_pending_alerts(self, items: list[dict[str, Any]]) -> None:
+        db = getattr(self.bot, "db", None)
+        if db is None or not db.is_connected:
+            return
+        await db.set_meta(
+            key=META_PENDING_ALERTS,
+            value=json.dumps(items[-MAX_PENDING_ALERTS:], ensure_ascii=False),
+            updated_at=settings.now().isoformat(),
+        )
+
+    async def _broadcast_embed(self, embed: discord.Embed, *, footer_time: str | None = None) -> tuple[int, bool]:
+        db = getattr(self.bot, "db", None)
+        if db is None or not db.is_connected:
+            return 0, True
         configs = await db.list_lab_alerts_configs()
+        if not configs:
+            return 0, False
+
         sent_count = 0
-        now_str = settings.now().strftime("%H:%M %Z")
+        retryable_failure = False
+        now_str = footer_time or settings.now().strftime("%H:%M %Z")
         embed.set_footer(text=f"La Pingüina • {now_str}")
+
         for cfg in configs:
-            guild = self.bot.get_guild(int(cfg["guild_id"]))
+            guild_id = int(cfg["guild_id"])
+            guild = self.bot.get_guild(guild_id)
             if guild is None:
                 continue
             ch_id = cfg.get("alert_channel_id")
@@ -155,16 +332,137 @@ class LabAlertsCog(commands.Cog):
                 continue
             channel = guild.get_channel(int(ch_id))
             if channel is None or not hasattr(channel, "send"):
+                logger.warning("Canal de alertas de The Lab %s no encontrado en guild %s.", ch_id, guild_id)
+                continue
+            missing = _missing_channel_perms(channel, guild.me)
+            if missing:
+                logger.error(
+                    "Faltan permisos en canal de alertas de The Lab #%s (%s) en guild %s: %s",
+                    getattr(channel, "name", ch_id),
+                    ch_id,
+                    guild_id,
+                    ", ".join(missing),
+                )
                 continue
             try:
                 await channel.send(embed=embed)
                 sent_count += 1
+            except (discord.Forbidden, discord.NotFound) as exc:
+                logger.error(
+                    "Sin acceso al canal de alertas de The Lab %s en guild %s: %s",
+                    ch_id,
+                    guild_id,
+                    exc,
+                )
             except discord.HTTPException as exc:
-                logger.warning("No se pudo enviar aviso de The Lab en guild %s: %s", guild.id, exc)
-        return sent_count
+                if exc.status >= 500:
+                    retryable_failure = True
+                logger.warning("No se pudo enviar aviso de The Lab en guild %s: %s", guild_id, exc)
+            except (aiohttp.ClientError, OSError, asyncio.TimeoutError) as exc:
+                retryable_failure = True
+                logger.warning("Red no disponible al enviar aviso de The Lab en guild %s: %s", guild_id, exc)
+        return sent_count, retryable_failure
+
+    async def _flush_pending_alerts(self) -> None:
+        async with self._flush_lock:
+            pending = await self._load_pending_alerts()
+            if not pending:
+                return
+            remaining: list[dict[str, Any]] = []
+            for idx, item in enumerate(pending):
+                embed = discord.Embed(
+                    title=str(item.get("title") or "Aviso de The Lab"),
+                    description=str(item.get("description") or ""),
+                    color=discord.Color(int(item.get("color") or WARN_COLOR.value)),
+                )
+                _, retryable = await self._broadcast_embed(
+                    embed,
+                    footer_time=str(item.get("footer_time") or "") or None,
+                )
+                if retryable:
+                    remaining = pending[idx:]
+                    break
+            await self._save_pending_alerts(remaining)
+
+    async def _enqueue_or_send(
+        self,
+        kind: str,
+        title: str,
+        description: str,
+        color: int,
+        *,
+        started_at: str | None = None,
+        ended_at: str | None = None,
+    ) -> None:
+        now_iso = settings.now().isoformat()
+        s_iso = started_at or now_iso
+        e_iso = ended_at or s_iso
+        alert = {
+            "kind": kind,
+            "title": title,
+            "description": description,
+            "color": int(color),
+            "started_at": s_iso,
+            "ended_at": e_iso,
+            "footer_time": _fmt_hhmm(e_iso),
+        }
+        async with self._flush_lock:
+            pending = await self._load_pending_alerts()
+            pending = consolidate_pending_alert(pending, alert)
+            await self._save_pending_alerts(pending)
+        await self._flush_pending_alerts()
+
+    async def _check_unexpected_reboot(self) -> None:
+        if self._boot_checked:
+            return
+        self._boot_checked = True
+        db = getattr(self.bot, "db", None)
+        if db is None or not db.is_connected:
+            return
+
+        now_wall = settings.now()
+        clean = await db.get_meta(META_CLEAN_SHUTDOWN)
+        last_hb_raw = await db.get_meta(META_LAST_HEARTBEAT)
+        await db.set_meta(META_CLEAN_SHUTDOWN, "0", now_wall.isoformat())
+
+        if clean == "1" or not last_hb_raw:
+            return
+        try:
+            last_hb = datetime.fromisoformat(last_hb_raw)
+            gap = (now_wall - last_hb).total_seconds()
+        except Exception:
+            return
+        if gap < UNEXPECTED_REBOOT_MIN_GAP_SECONDS:
+            return
+
+        dur = _format_duration_es(gap)
+        logger.warning(
+            "Reinicio inesperado / corte de energía detectado en The Lab (sin heartbeat por %s).",
+            dur,
+        )
+        await self._enqueue_or_send(
+            "unexpected_reboot",
+            "⚡ The Lab volvió en línea tras un corte o reinicio inesperado",
+            (
+                f"El servidor estuvo sin respuesta aproximadamente **{dur}** "
+                f"(último registro: **{_fmt_hhmm(last_hb_raw)}**, regreso: **{now_wall.strftime('%H:%M %Z')}**).\n"
+                "Los servicios se están terminando de levantar automáticamente."
+            ),
+            WARN_COLOR.value,
+            started_at=last_hb_raw,
+            ended_at=now_wall.isoformat(),
+        )
 
     @tasks.loop(seconds=settings.lab_alerts_interval_seconds)
     async def _lab_poll_loop(self) -> None:
+        db = getattr(self.bot, "db", None)
+        await self._check_unexpected_reboot()
+        await self._flush_pending_alerts()
+
+        if db is not None and db.is_connected:
+            now_iso = settings.now().isoformat()
+            await db.set_meta(META_LAST_HEARTBEAT, now_iso, now_iso)
+
         lab_health = getattr(self.bot, "lab_health", None)
         if lab_health is None:
             return
@@ -174,6 +472,7 @@ class LabAlertsCog(commands.Cog):
             return
 
         now = time.monotonic()
+        now_wall_iso = settings.now().isoformat()
 
         # Sembrar estado inicial sin spamear alertas al reiniciar el bot.
         if not self._initialized:
@@ -195,16 +494,16 @@ class LabAlertsCog(commands.Cog):
                 self._suppress_services_until,
                 now + settings.lab_power_grace_seconds,
             )
-            await self._broadcast_embed(
-                discord.Embed(
-                    title="⚡ Corte de luz en The Lab",
-                    description=(
-                        "El servidor pasó a respaldo de batería. "
-                        "Los servicios compartidos (música, media, archivos y juegos) pueden pausarse temporalmente. "
-                        "Avisaré cuando regrese la luz."
-                    ),
-                    color=CRIT_COLOR,
-                )
+            await self._enqueue_or_send(
+                "power_outage",
+                "⚡ Corte de luz en The Lab",
+                (
+                    "El servidor pasó a respaldo de batería. "
+                    "Los servicios compartidos (música, media, archivos y juegos) pueden pausarse temporalmente. "
+                    "Avisaré cuando regrese la luz."
+                ),
+                CRIT_COLOR.value,
+                started_at=now_wall_iso,
             )
         elif not status.on_battery and self._on_battery:
             self._on_battery = False
@@ -212,15 +511,16 @@ class LabAlertsCog(commands.Cog):
                 self._suppress_services_until,
                 now + settings.lab_power_grace_seconds,
             )
-            await self._broadcast_embed(
-                discord.Embed(
-                    title="✅ Regresó la luz en The Lab",
-                    description=(
-                        "Restaurando servicios automáticamente "
-                        "(puede tardar 1–2 minutos en volver todo)."
-                    ),
-                    color=OK_COLOR,
-                )
+            await self._enqueue_or_send(
+                "power_restored",
+                "✅ Regresó la luz en The Lab",
+                (
+                    "Restaurando servicios automáticamente "
+                    "(puede tardar 1–2 minutos en volver todo)."
+                ),
+                OK_COLOR.value,
+                started_at=now_wall_iso,
+                ended_at=now_wall_iso,
             )
 
         # 2. Almacenamiento multimedia compartido (media_ready)
@@ -233,12 +533,13 @@ class LabAlertsCog(commands.Cog):
                     now + settings.lab_power_grace_seconds,
                 )
                 if not status.on_battery:
-                    await self._broadcast_embed(
-                        discord.Embed(
-                            title="✅ Servicios de media y archivos de vuelta en línea",
-                            description="Ya puedes usar **Navidrome**, **Jellyfin**, **Immich**, **Nextcloud** y **Tunearr** con normalidad.",
-                            color=OK_COLOR,
-                        )
+                    await self._enqueue_or_send(
+                        "media_up",
+                        "✅ Servicios de media y archivos de vuelta en línea",
+                        "Ya puedes usar **Navidrome**, **Jellyfin**, **Immich**, **Nextcloud** y **Tunearr** con normalidad.",
+                        OK_COLOR.value,
+                        started_at=now_wall_iso,
+                        ended_at=now_wall_iso,
                     )
         else:
             self._media_fail_streak += 1
@@ -250,12 +551,12 @@ class LabAlertsCog(commands.Cog):
                 )
                 recently_announced_power = (now - self._last_power_alert_at) < POWER_OUTAGE_SUPPRESS_MEDIA_SECONDS
                 if not status.on_battery and not recently_announced_power:
-                    await self._broadcast_embed(
-                        discord.Embed(
-                            title="⚠️ Servicios de media y archivos en mantenimiento temporal",
-                            description="**Navidrome**, **Jellyfin**, **Immich**, **Nextcloud** y **Tunearr** están temporalmente pausados.",
-                            color=WARN_COLOR,
-                        )
+                    await self._enqueue_or_send(
+                        "media_down",
+                        "⚠️ Servicios de media y archivos en mantenimiento temporal",
+                        "**Navidrome**, **Jellyfin**, **Immich**, **Nextcloud** y **Tunearr** están temporalmente pausados.",
+                        WARN_COLOR.value,
+                        started_at=now_wall_iso,
                     )
 
         # 3. Servicios públicos individuales (suprimidos en corte de luz, mantenimiento o gracia)
@@ -292,22 +593,22 @@ class LabAlertsCog(commands.Cog):
         if went_down:
             names = ", ".join(f"**{n}**" for n in went_down)
             label = "servicio no responde" if len(went_down) == 1 else "servicios no responden"
-            await self._broadcast_embed(
-                discord.Embed(
-                    title="🔴 Servicio temporalmente fuera de línea",
-                    description=f"Por el momento {label}: {names}.",
-                    color=CRIT_COLOR,
-                )
+            await self._enqueue_or_send(
+                "service_down",
+                "🔴 Servicio temporalmente fuera de línea",
+                f"Por el momento {label}: {names}.",
+                CRIT_COLOR.value,
+                started_at=now_wall_iso,
             )
         if came_up:
             names = ", ".join(f"**{n}**" for n in came_up)
             label = "ya está disponible" if len(came_up) == 1 else "ya están disponibles"
-            await self._broadcast_embed(
-                discord.Embed(
-                    title="🟢 Servicio de vuelta en línea",
-                    description=f"{names} {label}.",
-                    color=OK_COLOR,
-                )
+            await self._enqueue_or_send(
+                "service_up",
+                "🟢 Servicio de vuelta en línea",
+                f"{names} {label}.",
+                OK_COLOR.value,
+                started_at=now_wall_iso,
             )
 
     @_lab_poll_loop.before_loop
@@ -391,6 +692,15 @@ class LabAlertsCog(commands.Cog):
             updated_at=settings.now().isoformat(),
             alert_channel_id=target.id,
         )
+        missing = _missing_channel_perms(target, interaction.guild.me)
+        if missing:
+            await interaction.response.send_message(
+                (
+                    f"⚠️ Avisos públicos de The Lab guardados en {target.mention}, "
+                    f"pero me faltan estos permisos allí: **{', '.join(missing)}**."
+                )
+            )
+            return
         await interaction.response.send_message(
             f"🔔 Avisos públicos de The Lab configurados en {target.mention}."
         )
