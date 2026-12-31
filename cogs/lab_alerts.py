@@ -264,6 +264,7 @@ class LabAlertsCog(commands.Cog):
 
         if (
             downtime >= RECONNECT_ALERT_MIN_DISCONNECT_SECONDS
+            and not settings.lab_external_guardian
             and not self._on_battery
             and (now - self._last_power_alert_at) >= POWER_OUTAGE_SUPPRESS_MEDIA_SECONDS
         ):
@@ -425,6 +426,8 @@ class LabAlertsCog(commands.Cog):
         last_hb_raw = await db.get_meta(META_LAST_HEARTBEAT)
         await db.set_meta(META_CLEAN_SHUTDOWN, "0", now_wall.isoformat())
 
+        if settings.lab_external_guardian:
+            return
         if clean == "1" or not last_hb_raw:
             return
         try:
@@ -453,11 +456,28 @@ class LabAlertsCog(commands.Cog):
             ended_at=now_wall.isoformat(),
         )
 
+    async def _send_guardian_heartbeat(self) -> None:
+        url = settings.lab_guardian_url
+        if not url:
+            return
+        headers: dict[str, str] = {}
+        if settings.lab_guardian_token:
+            headers["X-Guardian-Token"] = settings.lab_guardian_token
+        try:
+            timeout = aiohttp.ClientTimeout(total=3)
+            async with aiohttp.ClientSession(timeout=timeout) as session:
+                async with session.post(url, headers=headers) as resp:
+                    await resp.read()
+        except Exception as exc:
+            logger.debug("No se pudo enviar heartbeat al vigilante externo: %s", exc)
+
     @tasks.loop(seconds=settings.lab_alerts_interval_seconds)
     async def _lab_poll_loop(self) -> None:
         db = getattr(self.bot, "db", None)
         await self._check_unexpected_reboot()
         await self._flush_pending_alerts()
+        if settings.lab_guardian_url:
+            await self._send_guardian_heartbeat()
 
         if db is not None and db.is_connected:
             now_iso = settings.now().isoformat()
@@ -494,34 +514,36 @@ class LabAlertsCog(commands.Cog):
                 self._suppress_services_until,
                 now + settings.lab_power_grace_seconds,
             )
-            await self._enqueue_or_send(
-                "power_outage",
-                "⚡ Corte de luz en The Lab",
-                (
-                    "El servidor pasó a respaldo de batería. "
-                    "Los servicios compartidos (música, media, archivos y juegos) pueden pausarse temporalmente. "
-                    "Avisaré cuando regrese la luz."
-                ),
-                CRIT_COLOR.value,
-                started_at=now_wall_iso,
-            )
+            if not settings.lab_external_guardian:
+                await self._enqueue_or_send(
+                    "power_outage",
+                    "⚡ Corte de luz en The Lab",
+                    (
+                        "El servidor pasó a respaldo de batería. "
+                        "Los servicios compartidos (música, media, archivos y juegos) pueden pausarse temporalmente. "
+                        "Avisaré cuando regrese la luz."
+                    ),
+                    CRIT_COLOR.value,
+                    started_at=now_wall_iso,
+                )
         elif not status.on_battery and self._on_battery:
             self._on_battery = False
             self._suppress_services_until = max(
                 self._suppress_services_until,
                 now + settings.lab_power_grace_seconds,
             )
-            await self._enqueue_or_send(
-                "power_restored",
-                "✅ Regresó la luz en The Lab",
-                (
-                    "Restaurando servicios automáticamente "
-                    "(puede tardar 1–2 minutos en volver todo)."
-                ),
-                OK_COLOR.value,
-                started_at=now_wall_iso,
-                ended_at=now_wall_iso,
-            )
+            if not settings.lab_external_guardian:
+                await self._enqueue_or_send(
+                    "power_restored",
+                    "✅ Regresó la luz en The Lab",
+                    (
+                        "Restaurando servicios automáticamente "
+                        "(puede tardar 1–2 minutos en volver todo)."
+                    ),
+                    OK_COLOR.value,
+                    started_at=now_wall_iso,
+                    ended_at=now_wall_iso,
+                )
 
         # 2. Almacenamiento multimedia compartido (media_ready)
         if status.media_ready:

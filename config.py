@@ -58,6 +58,9 @@ class Settings:
     lab_health_url: str
     lab_alerts_interval_seconds: int
     lab_power_grace_seconds: int
+    lab_guardian_url: str
+    lab_guardian_token: str
+    lab_external_guardian: bool
     lastfm_api_key: str
     lichess_api_token: str
     watchparty_internal_url: str
@@ -137,6 +140,10 @@ class Settings:
             lab_power_grace_seconds=max(
                 30, min(900, int(os.getenv("LAB_POWER_GRACE_SECONDS", "180").strip()))
             ),
+            lab_guardian_url=os.getenv("LAB_GUARDIAN_URL", "").strip(),
+            lab_guardian_token=os.getenv("LAB_GUARDIAN_TOKEN", "").strip(),
+            lab_external_guardian=os.getenv("LAB_EXTERNAL_GUARDIAN", "false").strip().lower()
+            in ("1", "true", "yes"),
             lastfm_api_key=os.getenv("LASTFM_API_KEY", "").strip(),
             lichess_api_token=os.getenv("LICHESS_API_TOKEN", "").strip(),
             watchparty_internal_url=os.getenv(
